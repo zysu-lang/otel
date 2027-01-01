@@ -1,0 +1,32 @@
+mod Sample do
+  pub type Records = (Tracer.Asked) -> Bool
+
+  pub fn all() :: Records, do: fn _ -> true end
+
+  pub fn none() :: Records, do: fn _ -> false end
+
+  # `share(10)` is ten in a hundred. It depends only on the trace id, so programs with the same share agree.
+  pub fn share(few: Int, of: Int = 100) :: Records do
+    let all = Int.max(1, of)
+
+    ratio(Float.from_int(Int.clamp(few, 0, all)) / Float.from_int(all))
+  end
+
+  # `part` is from 0.0 to 1.0. Follows the ProbabilitySampler of OpenTelemetry.
+  pub fn ratio(part: Float) :: Records do
+    let whole = 72057594037927936
+    let wanted = Float.to_int(Float.clamp(part, 0.0, 1.0) * Float.from_int(whole))
+    let least = whole - (if (wanted == nil), do: 0, else: wanted)
+
+    fn asked -> asked.chance >= least end
+  end
+
+  # Follows the choice of the caller. `records` is for a trace that begins here.
+  pub fn as_parent(records: Records) :: Records do
+    fn asked ->
+      let parent = asked.parent
+
+      if (parent == nil), do: records(asked), else: parent.sampled
+    end
+  end
+end

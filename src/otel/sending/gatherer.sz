@@ -1,0 +1,304 @@
+from otel import { Line, Span, TraceContext }
+from std.os import { Counter, Loan, Mailbox, Processes }
+
+# Keeps each request together until it ends: only then are its marks known, and whether it failed or was slow.
+mod Gatherer do
+  pub type Message =
+    # The key is the id of the first span. It must come before anything else of the request.
+    | {:begun, Int, TraceContext}
+    # Something of the request, and its size.
+    | {:came, Int, Item.Item, Int}
+    # A span whose process died, and the counter of open spans to lower.
+    | {:lost, Span, Counter} | {:mark, Int, String, Span.Value}
+    # The request ended. True to send its spans.
+    | {:over, Int, Bool}
+    # Answers after everything that came before. True also gives on what is still open.
+    | {:look, Bool, Pid(:ok)}
+    # Asks what is known by now of the request.
+    | {:about, Int, Pid(Known)} | :gone
+
+  # `held` and `held_bytes` count what is here or on its way here.
+  pub struct Place do
+    box: Pid(Message)
+    held: Counter
+    held_bytes: Counter
+    most: Int
+    most_bytes: Int
+    left_out: Counter
+    failed: Bool
+    slow_ms: Int?
+    spans: Lane
+    lines: [Lane]
+    loan: [Loan]
+  end
+
+  struct Group do
+    items: [{Item.Item, Int}] = []
+    marks: [{String, Span.Value}] = []
+    context: TraceContext
+  end
+
+  pub type Known = {:known, [{String, Span.Value}], TraceContext} | :nobody
+
+  type Past = {Bool, [{String, Span.Value}], TraceContext}
+
+  struct Kept do
+    place: Place
+    box: Mailbox(Message)
+    groups: %{String => Group}
+    past: %{String => Past}
+    # The keys of `past` in order of age: `front` has the oldest first, and `back` the newest first.
+    front: [String] = []
+    back: [String] = []
+    count: Int = 0
+  end
+
+  fn remembered() :: Int, do: 4096
+
+  pub fn opened(sink bare: Place, sink held: Mailbox(Message)) :: Place do
+    let box = Mailbox.pid(held)
+    let inner = copy bare
+    let _ = spawn fn -> watched(held, inner) end
+
+    %Place{bare | loan: [Loan.telling(box, :gone)]}
+  end
+
+  # If it dies, what it held is lost, and the next one counts it.
+  fn watched(sink box: Mailbox(Message), place: Place) :: :ok do
+    keeping(%Kept{place: copy place, box: box, groups: Map.new(), past: Map.new()})
+  end
+
+  # Runs in the process that ended the item. Without room, a chosen item goes on alone, and the rest is dropped.
+  pub fn given(place: Place, key: Int, item: Item.Item, chosen: Bool) :: :ok do
+    let bytes = Item.size(item)
+    let before = Counter.add(place.held, 1)
+    let heavy = Counter.add(place.held_bytes, bytes) + bytes > place.most_bytes
+
+    if (before < place.most and not heavy) do
+      Processes.post(place.box, {:came, key, item, bytes})
+    else
+      left(place, 1, bytes)
+      passed(place, item, chosen)
+    end
+    :ok
+  end
+
+  fn left(place: Place, count: Int, bytes: Int) :: :ok do
+    let _ = Counter.add(place.held, 0 - count)
+    let _ = Counter.add(place.held_bytes, 0 - bytes)
+
+    :ok
+  end
+
+  fn passed(place: Place, item: Item.Item, chosen: Bool) :: :ok do
+    case item do
+      {:line, _} ->
+        List.each(place.lines, fn lane -> Lane.given(lane, copy item) end)
+
+      {:span, _} when chosen ->
+        Lane.given(place.spans, copy item)
+
+      _ ->
+        let _ = Counter.add(place.left_out, 1)
+
+        :ok
+    end
+  end
+
+  pub fn known(place: Place, line: Line, key: Int, ms: Int) :: Line do
+    let answer: Mailbox(Known) = Mailbox.open()
+
+    Processes.post(place.box, {:about, key, Mailbox.pid(answer)})
+    let told: Known = case Mailbox.take(answer, ms) do
+      {:value, found} -> found
+      :empty -> :nobody
+    end
+
+    Mailbox.close(answer)
+    case told do
+      {:known, marks, context} ->
+        case Item.marked({:line, copy line}, marks, context) do
+          {:line, whole} -> whole
+          _ -> line
+        end
+
+      :nobody -> line
+    end
+  end
+
+  pub fn looked(place: Place, all: Bool, ms: Int) :: :ok do
+    let answer: Mailbox(:ok) = Mailbox.open()
+
+    Processes.post(place.box, {:look, all, Mailbox.pid(answer)})
+    let _ = Mailbox.take(answer, Int.max(0, ms))
+
+    Mailbox.close(answer)
+  end
+
+  fn keeping(sink k: Kept) :: :ok do
+    case Mailbox.take(k.box, -1) do
+      {:value, :gone} ->
+        let _ = emptied(k)
+
+        :ok
+
+      {:value, message} -> keeping(heard(k, message))
+
+      :empty -> keeping(k)
+    end
+  end
+
+  fn heard(sink k: Kept, sink message: Message) :: Kept do
+    case message do
+      {:begun, key, context} ->
+        %Kept{k | groups: Map.put(k.groups, "#{key}", %Group{context: context})}
+
+      {:about, key, asker} ->
+        Processes.post(asker, told_of(k, "#{key}"))
+        k
+
+      {:came, key, item, bytes} ->
+        came(k, "#{key}", item, bytes)
+
+      {:lost, span, open} ->
+        let ended = Span.ended_now(span, {:failed, Span.gone()})
+        let item: Item.Item = {:span, copy ended}
+        let bytes = Item.size(item)
+        let key = "#{Span.request(ended.span)}"
+        let first = Span.first?(ended.span)
+        let _ = Counter.add(k.place.held, 1)
+        let _ = Counter.add(k.place.held_bytes, bytes)
+        let next = came(k, key, item, bytes)
+        let _ = Counter.add(open, -1)
+
+        if (first), do: over(next, key, ended.span.context.sampled or next.place.failed), else: next
+
+      {:mark, key, name, value} ->
+        marked(k, "#{key}", {name, value})
+
+      {:over, key, chosen} ->
+        over(k, "#{key}", chosen)
+
+      {:look, all, asker} ->
+        let next = if (all), do: emptied(k), else: k
+
+        Processes.post(asker, :ok)
+        next
+
+      :gone -> k
+    end
+  end
+
+  fn came(sink k: Kept, key: String, sink item: Item.Item, bytes: Int) :: Kept do
+    case {Map.get(k.groups, key), Map.get(k.past, key)} do
+      {nil, nil} ->
+        # The request ended long ago or is unknown: send it alone.
+        left(k.place, 1, bytes)
+        passed(k.place, item, chosen_itself?(item))
+        k
+
+      {nil, {chosen, marks, context}} ->
+        left(k.place, 1, bytes)
+        passed(k.place, Item.marked(item, marks, context), chosen)
+        k
+
+      {group, _} ->
+        %Kept{k | groups: Map.put(k.groups, key, %Group{group | items: [{item, bytes} | group.items]})}
+    end
+  end
+
+  fn chosen_itself?(item: Item.Item) :: Bool do
+    case item do
+      {:span, ended} -> ended.span.context.sampled
+      _ -> true
+    end
+  end
+
+  fn told_of(k: Kept, key: String) :: Known do
+    case {Map.get(k.groups, key), Map.get(k.past, key)} do
+      {nil, nil} -> :nobody
+      {nil, {_, marks, context}} -> {:known, copy marks, copy context}
+      {group, _} -> {:known, copy group.marks, copy group.context}
+    end
+  end
+
+  fn marked(sink k: Kept, key: String, mark: {String, Span.Value}) :: Kept do
+    let {name, _} = mark
+
+    case Map.get(k.groups, key) do
+      nil -> k
+
+      group ->
+        let others = List.filter(group.marks, fn one ->
+          let {own, _} = one
+
+          own != name
+        end)
+
+        %Kept{k | groups: Map.put(k.groups, key, %Group{group | marks: [copy mark | others]})}
+    end
+  end
+
+  fn over(sink k: Kept, key: String, chosen: Bool) :: Kept do
+    case Map.get(k.groups, key) do
+      nil -> k
+
+      group ->
+        given_on(k.place, group, chosen)
+        remembering(%Kept{k | groups: Map.delete(k.groups, key)}, key, {chosen, copy group.marks, copy group.context})
+    end
+  end
+
+  fn given_on(place: Place, group: Group, chosen: Bool) :: :ok do
+    List.each(List.reverse(group.items), fn one ->
+      let {item, bytes} = one
+
+      left(place, 1, bytes)
+      case item do
+        {:span, _} when not chosen -> :ok
+        _ -> passed(place, Item.marked(copy item, group.marks, group.context), true)
+      end
+    end)
+  end
+
+  # At the end of the program: sends what is still open, if it was chosen.
+  fn emptied(sink k: Kept) :: Kept do
+    List.each(Map.values(k.groups), fn group ->
+      given_on(k.place, group, List.any?(group.items, fn one ->
+        case one do
+          {{:span, ended}, _} -> ended.span.context.sampled
+          _ -> false
+        end
+      end))
+    end)
+    %Kept{k | groups: Map.new()}
+  end
+
+  fn remembering(sink k: Kept, key: String, past: Past) :: Kept do
+    var next = k
+
+    next.past = Map.put(next.past, key, past)
+    next.back = [key | next.back]
+    next.count = next.count + 1
+    if (next.count <= remembered()), do: next, else: forgot(next)
+  end
+
+  fn forgot(sink k: Kept) :: Kept do
+    var next = k
+
+    if (next.front == []) do
+      next.front = List.reverse(next.back)
+      next.back = []
+    end
+    case next.front do
+      [] ->
+        next
+
+      [first | rest] ->
+        next.past = Map.delete(next.past, first)
+        next.front = rest
+        next.count = next.count - 1
+        next
+    end
+  end
+end

@@ -1,0 +1,59 @@
+from std.io import { Log }
+
+# Logs a line with the trace of a span. In text the ids come first, so that a message cannot fake them. With `logs:` it
+# is data, and goes out even if the trace is not recorded.
+mod SpanLog do
+  pub type Attributes = [{String, Span.Value}]
+
+  pub fn debug(span: Span, text: String, attributes: Attributes = []) :: :ok do
+    line(span, :debug, text, attributes: attributes)
+  end
+
+  pub fn info(span: Span, text: String, attributes: Attributes = []) :: :ok do
+    line(span, :info, text, attributes: attributes)
+  end
+
+  pub fn warning(span: Span, text: String, attributes: Attributes = []) :: :ok do
+    line(span, :warning, text, attributes: attributes)
+  end
+
+  pub fn error(span: Span, text: String, attributes: Attributes = []) :: :ok do
+    line(span, :error, text, attributes: attributes)
+  end
+
+  pub fn line(span: Span, level: Log.Level, text: String, attributes: Attributes = [], event: String = "") :: :ok do
+    written(span, level, text, attributes, event, true)
+  end
+
+  # Skips the Guard: only for values that the caller knows to be safe.
+  pub fn known(span: Span, level: Log.Level, event: String, text: String, attributes: Attributes) :: :ok do
+    written(span, level, text, attributes, event, false)
+  end
+
+  fn written(span: Span, level: Log.Level, text: String, attributes: Attributes, event: String, guarded: Bool) :: :ok do
+    let c = span.context
+
+    case span.lines do
+      [%Receiver.Lines{least: least} | _] when not Line.told?(level, least) ->
+        :ok
+
+      [%Receiver.Lines{most: most, guard: guard} | _] ->
+        let fields = Line.fields(attributes)
+        let bare = Line.now(level, copy text, most)
+        let whole = %Line{
+          bare | attributes: List.reverse(if (guarded), do: Guard.fields(guard, fields), else: fields),
+          context: copy c,
+          event: copy event
+        }
+
+        Receiver.said(span.lines, whole, span.whole)
+
+      [] ->
+        if (TraceContext.valid?(c)) do
+          Log.line(level, "trace_id=#{TraceContext.trace_id(c)} span_id=#{TraceContext.span_id(c)} #{text}")
+        else
+          Log.line(level, text)
+        end
+    end
+  end
+end

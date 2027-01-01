@@ -1,0 +1,115 @@
+# The position in a trace that goes from one program to another, as W3C Trace Context (level 1).
+mod TraceContext do
+  pub struct
+    high: Int = 0,
+    low: Int = 0,
+    span: Int = 0,
+    sampled: Bool = false,
+    # The tracestate of other systems: passed on, and never read.
+    state: String = ""
+
+  pub fn valid?(c: TraceContext) :: Bool, do: (c.high != 0 or c.low != 0) and c.span != 0
+
+  # nil when the header is missing, repeated or malformed. Anyone can write it: use it only from a sender you trust.
+  pub fn from_headers(headers: [{String, String}]) :: TraceContext? do
+    case values(headers, "traceparent") do
+      [text] -> parse(text, state: String.join(values(headers, "tracestate"), ","))
+      _ -> nil
+    end
+  end
+
+  fn values(headers: [{String, String}], name: String) :: [String] do
+    List.flat_map(headers, fn header ->
+      let {found, value} = header
+
+      if (String.lower(found) == name), do: [copy value], else: []
+    end)
+  end
+
+  pub fn parse(text: String, state: String = "") :: TraceContext? do
+    if (not shaped?(text)) do
+      nil
+    else
+      with {:ok, _} <- hex(text, 0, 2),
+           {:ok, high} <- hex(text, 3, 16),
+           {:ok, low} <- hex(text, 19, 16),
+           {:ok, span} <- hex(text, 36, 16),
+           {:ok, flags} <- hex(text, 53, 2) do
+        let found = %TraceContext{high: high, low: low, span: span, sampled: Int.odd?(flags), state: passed_on(state)}
+
+        if (valid?(found)), do: found, else: nil
+      else
+        {:error, _} -> nil
+      end
+    end
+  end
+
+  fn shaped?(text: String) :: Bool do
+    let size = String.byte_size(text)
+
+    if (size < 55) do
+      false
+    else
+      let first = String.starts_with?(text, "00")
+      let ended = size == 55 or (not first and dash?(text, 55))
+
+      ended and dash?(text, 2) and dash?(text, 35) and dash?(text, 52) and not String.starts_with?(text, "ff")
+    end
+  end
+
+  fn dash?(text: String, at: Int) :: Bool, do: String.byte_at(text, at) == 45
+
+  # Drops a tracestate over 512 bytes or with characters that no header may have.
+  fn passed_on(state: String) :: String do
+    if (String.byte_size(state) <= 512 and printed?(state, 0)), do: state, else: ""
+  end
+
+  fn printed?(text: String, at: Int) :: Bool do
+    cond do
+      at == String.byte_size(text) -> true
+      not Int.between?(String.byte_at(text, at), 32, 126) -> false
+      true -> printed?(text, at + 1)
+    end
+  end
+
+  # Lower case only, as the standard requires.
+  fn hex(text: String, at: Int, count: Int, made: Int = 0) :: Result(Int, :bad) do
+    if (count == 0) do
+      {:ok, made}
+    else
+      let byte = String.byte_at(text, at)
+
+      cond do
+        Int.between?(byte, 48, 57) -> hex(text, at + 1, count - 1, made: (made <<< 4) ||| (byte - 48))
+        Int.between?(byte, 97, 102) -> hex(text, at + 1, count - 1, made: (made <<< 4) ||| (byte - 87))
+        true -> {:error, :bad}
+      end
+    end
+  end
+
+  pub fn headers(c: TraceContext) :: [{String, String}] do
+    cond do
+      not valid?(c) -> []
+      c.state == "" -> [{"traceparent", show(c)}]
+      true -> [{"traceparent", show(c)}, {"tracestate", c.state}]
+    end
+  end
+
+  pub fn show(c: TraceContext) :: String do
+    "00-#{trace_id(c)}-#{span_id(c)}-#{if (c.sampled), do: "01", else: "00"}"
+  end
+
+  pub fn trace_id(c: TraceContext) :: String, do: digits(digits("", c.high, 60), c.low, 60)
+
+  pub fn span_id(c: TraceContext) :: String, do: digits("", c.span, 60)
+
+  fn digits(sink out: String, word: Int, at: Int) :: String do
+    if (at < 0) do
+      out
+    else
+      let digit = (word >>> at) &&& 15
+
+      digits(String.byte_appended(out, if (digit < 10), do: digit + 48, else: digit + 87), word, at - 4)
+    end
+  end
+end

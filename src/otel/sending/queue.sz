@@ -1,0 +1,178 @@
+from otel import { Line }
+from otel.wire import { LineText }
+from std.io import { Console, Log }
+from std.os import { Counter, Processes }
+
+# Counts what ended and what became of it. Each counter only grows, and `ended` is raised before any other, so the sum
+# is right at any moment, whatever process died.
+mod Queue do
+  pub struct
+    most: Int,
+    most_bytes: Int,
+    ended: Counter,
+    sent: Counter,
+    full: Counter,
+    refused: Counter,
+    # The room that is taken, and how much of it the Keeper holds: if it dies, the next one counts that as lost.
+    spans: Counter,
+    bytes: Counter,
+    held: Counter,
+    held_bytes: Counter,
+    # Not zero after the log said that spans are being lost, until it says that they are sent again.
+    told: Counter,
+    closed: Counter,
+    # "spans", "lines" or "printed lines", for the log.
+    what: String = "spans"
+
+  pub struct Sum do
+    sent: Int
+    waiting: Int
+    full: Int
+    refused: Int
+  end
+
+  pub fn new(most: Int, most_bytes: Int, what: String = "spans") :: Queue do
+    %Queue{
+      most: most,
+      most_bytes: most_bytes,
+      ended: Counter.new(),
+      sent: Counter.new(),
+      full: Counter.new(),
+      refused: Counter.new(),
+      spans: Counter.new(),
+      bytes: Counter.new(),
+      held: Counter.new(),
+      held_bytes: Counter.new(),
+      told: Counter.new(),
+      closed: Counter.new(),
+      what: what
+    }
+  end
+
+  # True when there is room for it. Otherwise it is lost, and counted.
+  pub fn entered?(queue: Queue, bytes: Int) :: Bool do
+    let _ = Counter.add(queue.ended, 1)
+
+    if (closed?(queue)) do
+      let _ = Counter.add(queue.full, 1)
+
+      false
+    else
+      let before = Counter.add(queue.spans, 1)
+      let heavy = Counter.add(queue.bytes, bytes) + bytes > queue.most_bytes
+
+      if (before < queue.most and not heavy) do
+        true
+      else
+        left(queue, 1, bytes)
+        let _ = Counter.add(queue.full, 1)
+
+        warned(queue, "the queue is full")
+        false
+      end
+    end
+  end
+
+  fn left(queue: Queue, spans: Int, bytes: Int) :: :ok do
+    let _ = Counter.add(queue.spans, 0 - spans)
+    let _ = Counter.add(queue.bytes, 0 - bytes)
+
+    :ok
+  end
+
+  pub fn taken(queue: Queue, bytes: Int) :: :ok do
+    let _ = Counter.add(queue.held, 1)
+    let _ = Counter.add(queue.held_bytes, bytes)
+
+    :ok
+  end
+
+  fn given_back(queue: Queue, spans: Int, bytes: Int) :: :ok do
+    let _ = Counter.add(queue.held, 0 - spans)
+    let _ = Counter.add(queue.held_bytes, 0 - bytes)
+
+    left(queue, spans, bytes)
+  end
+
+  pub fn done(queue: Queue, spans: Int, bytes: Int, refused: Int, why: String) :: :ok do
+    let _ = Counter.add(queue.sent, spans - refused)
+    let _ = Counter.add(queue.refused, refused)
+
+    given_back(queue, spans, bytes)
+    if (refused > 0), do: warned(queue, why)
+    :ok
+  end
+
+  pub fn late(queue: Queue, bytes: Int) :: :ok do
+    let _ = Counter.add(queue.full, 1)
+
+    given_back(queue, 1, bytes)
+  end
+
+  pub fn recounted(queue: Queue) :: :ok do
+    let held = Counter.value(queue.held)
+
+    if (held > 0) do
+      done(queue, held, Counter.value(queue.held_bytes), held, "the process that keeps them died")
+    else
+      :ok
+    end
+  end
+
+  # Reads `ended` last, so that it is never behind the others.
+  pub fn sum(queue: Queue) :: Sum do
+    let sent = Counter.value(queue.sent)
+    let full = Counter.value(queue.full)
+    let refused = Counter.value(queue.refused)
+
+    %Sum{sent: sent, full: full, refused: refused, waiting: Counter.value(queue.ended) - sent - full - refused}
+  end
+
+  pub fn close(queue: Queue) :: :ok do
+    let _ = Counter.add(queue.closed, 1)
+
+    :ok
+  end
+
+  pub fn closed?(queue: Queue) :: Bool, do: Counter.value(queue.closed) > 0
+
+  pub fn lost(queue: Queue) :: Int, do: Counter.value(queue.full) + Counter.value(queue.refused)
+
+  fn warned(queue: Queue, why: String) :: :ok do
+    if (Counter.value(queue.told) == 0 and Counter.add(queue.told, 1) == 0) do
+      let text = "otel: #{queue.what} are being lost: #{why}"
+
+      # Not part of whatever request found it.
+      Processes.trace_with(0, fn ->
+        written(queue, :warning, text)
+      end)
+    else
+      :ok
+    end
+  end
+
+  # The log may be what fails, so this goes straight to standard error.
+  fn written(queue: Queue, level: Log.Level, text: String) :: :ok do
+    cond do
+      queue.what != "spans" -> Console.error(LineText.of(Line.now(level, text, 4096)))
+      level == :warning -> Log.warning(text)
+      true -> Log.info(text)
+    end
+  end
+
+  pub fn recovered(queue: Queue) :: :ok do
+    let told = Counter.value(queue.told)
+
+    if (told > 0) do
+      let _ = Counter.add(queue.told, 0 - told)
+
+      let text = "otel: #{queue.what} are sent again; #{lost(queue)} were lost since the start"
+
+      Processes.trace_with(0, fn ->
+        written(queue, :info, text)
+      end)
+    else
+      :ok
+    end
+  end
+end

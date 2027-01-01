@@ -1,0 +1,57 @@
+# A String here is a buffer of bytes. Zero and empty values are left out, as in proto3.
+mod Protobuf do
+  pub fn number(sink out: String, field: Int, value: Int) :: String do
+    if (value == 0), do: out, else: chosen(out, field, value)
+  end
+
+  # For a field of a oneof, which is written even when it is zero.
+  pub fn chosen(sink out: String, field: Int, value: Int) :: String, do: varint(tag(out, field, 0), value)
+
+  pub fn text(sink out: String, field: Int, value: String) :: String do
+    if (value == ""), do: out, else: message(out, field, value)
+  end
+
+  pub fn message(sink out: String, field: Int, body: String) :: String do
+    String.appended(varint(tag(out, field, 2), String.byte_size(body)), body)
+  end
+
+  pub fn fixed32(sink out: String, field: Int, value: Int) :: String, do: lowest_first(tag(out, field, 5), value, 4)
+
+  pub fn fixed64(sink out: String, field: Int, value: Int) :: String, do: lowest_first(tag(out, field, 1), value, 8)
+
+  pub fn double(sink out: String, field: Int, value: Float) :: String do
+    let bits = Float.bits(value)
+
+    lowest_first(lowest_first(tag(out, field, 1), half(bits), 4), half(bits >>> 32), 4)
+  end
+
+  fn half(bits: UInt64) :: Int do
+    case UInt64.to_int(bits &&& 4294967295) do
+      nil -> 0
+      low -> low
+    end
+  end
+
+  pub fn id(sink out: String, value: Int, at: Int = 56) :: String do
+    if (at < 0), do: out, else: id(String.byte_appended(out, (value >>> at) &&& 255), value, at: at - 8)
+  end
+
+  fn tag(sink out: String, field: Int, kind: Int) :: String, do: varint(out, (field <<< 3) ||| kind)
+
+  # `>>>` copies the sign bit, so the mask removes it.
+  fn varint(sink out: String, value: Int) :: String do
+    if (value >= 0 and value < 128) do
+      String.byte_appended(out, value)
+    else
+      varint(String.byte_appended(out, (value &&& 127) ||| 128), (value >>> 7) &&& 144115188075855871)
+    end
+  end
+
+  fn lowest_first(sink out: String, value: Int, count: Int) :: String do
+    if (count == 0) do
+      out
+    else
+      lowest_first(String.byte_appended(out, value &&& 255), value >>> 8, count - 1)
+    end
+  end
+end

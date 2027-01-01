@@ -1,0 +1,93 @@
+from otel import { CutText, Span, TraceContext }
+
+# Writes an ExportTraceServiceRequest. Field numbers are from trace.proto and common.proto 1.12.0.
+mod SpanMessage do
+  pub fn batch(spans: [Span.Ended], resource: [{String, Span.Value}]) :: String do
+    let scope = Protobuf.message("", 1, Protobuf.text("", 1, "zysu"))
+    let scoped = List.reduce(spans, scope, fn one, out -> Protobuf.message(out, 2, span(one)) end)
+    let whole = Protobuf.message(Protobuf.message("", 1, attributes("", 1, resource)), 2, scoped)
+
+    Protobuf.message("", 1, whole)
+  end
+
+  pub fn span(ended: Span.Ended) :: String do
+    let span = ended.span
+    let c = span.context
+    let trace = Protobuf.message("", 1, Protobuf.id(Protobuf.id("", c.high), c.low))
+    let placed = Protobuf.text(Protobuf.message(trace, 2, Protobuf.id("", c.span)), 3, c.state)
+    let under = if (span.parent == 0), do: placed, else: Protobuf.message(placed, 4, Protobuf.id("", span.parent))
+    let named = Protobuf.number(Protobuf.text(under, 5, CutText.clean(span.name)), 6, kind(span.kind))
+    let timed = Protobuf.fixed64(Protobuf.fixed64(named, 7, ended.start), 8, ended.stop)
+    let described = Protobuf.number(attributes(timed, 9, span.attributes), 10, span.dropped)
+    let linked = List.reduce(List.reverse(span.links), described, fn one, out ->
+      Protobuf.message(out, 13, link(one))
+    end)
+
+    Protobuf.fixed32(judged(linked, ended.outcome), 16, flags(span))
+  end
+
+  fn link(c: TraceContext) :: String do
+    let trace = Protobuf.message("", 1, Protobuf.id(Protobuf.id("", c.high), c.low))
+    let placed = Protobuf.text(Protobuf.message(trace, 2, Protobuf.id("", c.span)), 3, c.state)
+
+    Protobuf.fixed32(placed, 6, if (c.sampled), do: 257, else: 256)
+  end
+
+  fn judged(sink out: String, outcome: Span.Outcome) :: String do
+    case outcome do
+      :unset -> out
+      {:failed, why} -> Protobuf.message(out, 15, Protobuf.number(Protobuf.text("", 2, CutText.clean(why)), 3, 2))
+    end
+  end
+
+  # Sampled (1), has a known parent location (256), and the parent is in another program (512).
+  fn flags(span: Span) :: Int, do: 257 + (if (span.from_outside), do: 512, else: 0)
+
+  # `all` has the last value first, and only that one is written: OTLP forbids repeated names.
+  pub fn attributes(sink out: String, field: Int, all: [{String, Span.Value}]) :: String do
+    List.reduce(once(all), out, fn one, made ->
+      let {name, given} = one
+
+      Protobuf.message(made, field, Protobuf.message(Protobuf.text("", 1, name), 2, value(given)))
+    end)
+  end
+
+  pub fn once(all: [{String, t}]) :: [{String, t}], do: once(all, [], [])
+
+  fn once(all: [{String, t}], seen: [String], sink found: [{String, t}]) :: [{String, t}] do
+    case all do
+      [] ->
+        List.reverse(found)
+
+      [{name, given} | rest] ->
+        # Two names may become equal when they are repaired.
+        let written = CutText.clean(name)
+
+        if (List.member?(seen, written)) do
+          once(rest, seen, found)
+        else
+          once(rest, [written | seen], [{written, given} | found])
+        end
+    end
+  end
+
+  fn value(given: Span.Value) :: String do
+    case given do
+      {:text, text} -> Protobuf.message("", 1, CutText.clean(text))
+      {:bool, true} -> Protobuf.chosen("", 2, 1)
+      {:bool, false} -> Protobuf.chosen("", 2, 0)
+      {:int, number} -> Protobuf.chosen("", 3, number)
+      {:float, number} -> Protobuf.double("", 4, number)
+    end
+  end
+
+  fn kind(kind: Span.Kind) :: Int do
+    case kind do
+      :internal -> 1
+      :server -> 2
+      :client -> 3
+      :producer -> 4
+      :consumer -> 5
+    end
+  end
+end

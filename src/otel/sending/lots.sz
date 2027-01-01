@@ -1,0 +1,40 @@
+# What waits, in lots of one batch, oldest first.
+mod Lots do
+  pub struct Lot do
+    items: [Item.Item] = []
+    count: Int = 0
+    bytes: Int = 0
+  end
+
+  # `last` is not full yet. `front` has the oldest lots in order, and `back` the newer ones in reverse.
+  pub struct
+    most: Int,
+    last: Lot,
+    front: [Lot] = [],
+    back: [Lot] = []
+
+  pub fn new(most: Int) :: Lots, do: %Lots{most: most, last: %Lot{}}
+
+  pub fn added(sink lots: Lots, sink item: Item.Item, bytes: Int) :: Lots do
+    let last = lots.last
+    let more = %Lot{items: [item | last.items], count: last.count + 1, bytes: last.bytes + bytes}
+
+    if (more.count >= lots.most) do
+      %Lots{lots | last: %Lot{}, back: [more | lots.back]}
+    else
+      %Lots{lots | last: more}
+    end
+  end
+
+  pub fn full?(lots: Lots) :: Bool, do: lots.front != [] or lots.back != []
+
+  pub fn empty?(lots: Lots) :: Bool, do: lots.last.count == 0 and not full?(lots)
+
+  pub fn next(sink lots: Lots) :: {Lot, Lots} do
+    case {lots.front, lots.back} do
+      {[first | rest], _} -> {first, %Lots{lots | front: rest}}
+      {[], []} -> {lots.last, %Lots{lots | last: %Lot{}}}
+      {[], back} -> next(%Lots{lots | front: List.reverse(back), back: []})
+    end
+  end
+end

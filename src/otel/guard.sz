@@ -1,0 +1,176 @@
+from std.io import { Log }
+
+# Decides what may be shown of a named value, so that an unmarked secret does not leak.
+mod Guard do
+  pub type Class = :shown | :personal | :secret
+
+  # `key` makes the words that stand for people. `strict` also hides every text without a mark.
+  pub struct
+    hidden key: String,
+    strict: Bool = false
+
+  pub fn guessed(name: String) :: Class do
+    let words = words(name)
+    let whole = String.lower(name)
+
+    cond do
+      List.any?(secret_parts(), fn one -> String.contains?(whole, one) end) -> :secret
+      List.any?(words, fn one -> List.member?(secret_words(), one) end) -> :secret
+      List.any?(words, fn one -> List.member?(personal_words(), one) end) -> :personal
+      true -> :shown
+    end
+  end
+
+  fn secret_parts() :: [String] do
+    ["password", "passwd", "senha", "secret", "segredo", "token", "credential", "authorization", "apikey", "cookie"]
+  end
+
+  fn secret_words() :: [String] do
+    [
+      "key",
+      "chave",
+      "code",
+      "codigo",
+      "otp",
+      "pin",
+      "cvv",
+      "cvc",
+      "jwt",
+      "bearer",
+      "signature",
+      "session",
+      "private",
+      "seed"
+    ]
+  end
+
+  fn personal_words() :: [String] do
+    [
+      "name",
+      "nome",
+      "email",
+      "mail",
+      "phone",
+      "telephone",
+      "telefone",
+      "celular",
+      "cpf",
+      "cnpj",
+      "ip",
+      "username",
+      "fullname",
+      "surname",
+      "birth",
+      "birthday",
+      "birthdate",
+      "nascimento"
+    ]
+  end
+
+  fn words(name: String) :: [String] do
+    let spaced = List.reduce(List.range(0, String.byte_size(name)), "", fn at, made ->
+      let byte = String.byte_at(name, at)
+      let before = if (at == 0), do: 0, else: String.byte_at(name, at - 1)
+
+      cond do
+        byte == 95 or byte == 45 or byte == 46 -> String.byte_appended(made, 32)
+        capital?(byte) and not capital?(before) -> String.byte_appended(String.byte_appended(made, 32), byte)
+        true -> String.byte_appended(made, byte)
+      end
+    end)
+
+    String.words(String.lower(spaced))
+  end
+
+  fn capital?(byte: Int) :: Bool, do: byte >= 65 and byte <= 90
+
+  pub fn word(key: String, written: String) :: String, do: Masked.text(key, String.lower(String.trim(written)))
+
+  # `marks` is by path, "login.name", and wins over the name. A `:word`, as an atom or a date, is always shown.
+  pub fn fields(guard: Guard, all: Log.Fields, marks: [{String, Class}] = []) :: Log.Fields do
+    inside(guard, all, marks, "")
+  end
+
+  fn inside(guard: Guard, all: Log.Fields, marks: [{String, Class}], way: String) :: Log.Fields do
+    let alternative = alternative(all)
+
+    List.map(all, fn one ->
+      let {name, given} = one
+      let place = way <> name
+      let said = List.find(marks, fn mark ->
+        let {marked, _} = mark
+
+        marked == place
+      end)
+      let shown = case said do
+        {_, class} -> value(guard, class, class == :shown, given, marks, place)
+
+        nil ->
+          let held = alternative != nil and (name == "value" or name == "values")
+          let class = guessed(if (held and alternative != nil), do: alternative, else: name)
+
+          value(guard, class, not guard.strict, given, marks, place)
+      end
+
+      {copy name, shown}
+    end)
+  end
+
+  # {:token, "..."} has no field name, so the name of the alternative counts.
+  fn alternative(all: Log.Fields) :: String? do
+    case all do
+      [{"type", {:word, name}}, {second, _} | _] when second == "value" or second == "values" -> name
+      _ -> nil
+    end
+  end
+
+  fn value(
+    guard: Guard,
+    class: Class,
+    texts: Bool,
+    given: Log.Value,
+    marks: [{String, Class}],
+    way: String
+  ) :: Log.Value do
+    case {class, given} do
+      {_, :null} ->
+        :null
+
+      {:secret, _} ->
+        {:text, "#hidden"}
+
+      {_, {:list, items}} ->
+        {:list, List.map(items, fn one -> value(guard, class, texts, one, marks, way) end)}
+
+      # The keys of a map may hold anything, so only the values are kept.
+      {_, {:keyed, fields}} ->
+        let items = List.map(fields, fn one ->
+          let {_, item} = one
+
+          value(guard, class, texts, item, marks, way)
+        end)
+
+        {:map, [{"#values", {:list, items}}]}
+
+      {:personal, {:text, written}} ->
+        {:text, word(guard.key, written)}
+
+      {:personal, {:word, written}} ->
+        {:text, word(guard.key, written)}
+
+      {:personal, {:int, number}} ->
+        {:text, word(guard.key, "#{number}")}
+
+      {:personal, _} ->
+        {:text, "#hidden"}
+
+      {_, {:map, fields}} ->
+        {:map, inside(guard, fields, marks, way <> ".")}
+
+      {_, {:text, _}} when not texts ->
+        {:text, "#text"}
+
+      _ -> copy given
+    end
+  end
+end

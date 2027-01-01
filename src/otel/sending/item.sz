@@ -1,0 +1,30 @@
+from otel import { Line, Span, TraceContext }
+
+mod Item do
+  pub type Item = {:span, Span.Ended} | {:line, Line}
+
+  pub fn size(item: Item) :: Int do
+    case item do
+      {:span, ended} -> Span.size(ended)
+      {:line, line} -> Line.size(line)
+    end
+  end
+
+  # Adds the marks of the request. A span keeps its own value of a name, and a field of a line is renamed.
+  pub fn marked(sink item: Item, marks: [{String, Span.Value}], context: TraceContext) :: Item do
+    case item do
+      {:span, ended} -> {:span, %Span.Ended{ended | span: Span.marked(ended.span, marks)}}
+
+      {:line, line} ->
+        let own = line.context
+
+        {
+          :line,
+          %Line{
+            line | attributes: Line.beside(line.attributes, Line.fields(marks)),
+            context: if (own == nil), do: copy context, else: own
+          }
+        }
+    end
+  end
+end

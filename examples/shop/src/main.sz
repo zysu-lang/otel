@@ -1,0 +1,111 @@
+from std.io import { Log }
+from std.net import { Tcp }
+from std.os import { Mailbox, Task }
+from std.net.http import { Http, HttpExchange, HttpServerConfig }
+from otel import { Otel, Sample, Span, SpanLog, TraceContext, Tracer }
+
+# `shop` sends the spans of an order to http://localhost:4318. `shop test` looks at a span without a collector.
+mod Main do
+  pub fn main(args: [String]) :: :ok do
+    case args do
+      ["test"] -> tested()
+      _ -> run()
+    end
+  end
+
+  fn run() :: :ok do
+    let settings = %Otel.Settings{service: "shop", records: Sample.all()}
+
+    case Otel.open(settings) do
+      {:ok, otel} ->
+        work(otel.tracer)
+        let report = Otel.close(otel, 1000)
+
+        print("#{report.sent} spans were sent, and #{report.lost} were lost")
+
+      {:error, why} -> print(why)
+    end
+  end
+
+  fn work(tracer: Tracer) :: :ok do
+    let request = Span.begin(tracer, "order", kind: :server)
+
+    print("#{ordered(request, 7)}")
+    Span.finish(request)
+  end
+
+  fn ordered(span: Span, id: Int) :: Int do
+    let price = Task.async(fn -> priced(span, id) end)
+    let stock = asked(span, "http://127.0.0.1:#{served()}/stock")
+
+    SpanLog.info(span, "the stock is #{stock}")
+    Task.await(price, 1000)
+  end
+
+  fn priced(span: Span, id: Int) :: Int do
+    let mine = Span.child(span, "price")
+    let cents = id * 100
+
+    Span.finish(Span.set(mine, "order.cents", cents))
+    cents
+  end
+
+  fn asked(span: Span, url: String) :: String do
+    let mine = Span.child(span, "GET", kind: :client)
+    var client = Http.client()
+    let answer = Http.request(&client, "GET", url, Span.headers(mine), Binary.new(0))
+
+    Http.close_client(&client)
+    case answer do
+      {:ok, found} ->
+        Span.finish(Span.set(mine, "http.response.status_code", found.status))
+        "#{Binary.to_string(found.body)}"
+
+      {:error, why} ->
+        Span.finish(mine, outcome: {:failed, "#{why}"})
+        "unknown"
+    end
+  end
+
+  # Another service, in the same program only for the example.
+  fn served() :: Int do
+    case Tcp.listen(0) do
+      {:ok, listeners} ->
+        let port = listeners.port
+        let config = %HttpServerConfig{connections: 1}
+        let _ = spawn fn -> Http.serve(listeners, fn ex -> stock(ex) end, config: config) end
+
+        port
+
+      {:error, _} -> 0
+    end
+  end
+
+  fn stock(ex: HttpExchange) :: HttpExchange do
+    let parent = TraceContext.from_headers(Http.fields(ex))
+
+    Http.respond_text(ex, 200, [], if (parent == nil), do: "0", else: "3")
+  end
+
+  pub fn charged(span: Span, cents: Int) :: Int do
+    Span.measure(span, "charge the card", fn _ -> cents / 2 end)
+  end
+
+  pub fn from_variables(settings: Otel.Settings) :: Result(Otel, String) do
+    let {chosen, faults} = Otel.from_env(settings)
+
+    List.each(faults, fn one -> Log.warning(one) end)
+    Otel.open(chosen)
+  end
+
+  fn tested() :: :ok do
+    let box: Mailbox(Span.Ended) = Mailbox.open()
+    let tracer = Tracer.telling(Mailbox.pid(box), Sample.all())
+    let cents = priced(Span.begin(tracer, "test"), 7)
+
+    case Mailbox.take(box, 1000) do
+      {:value, ended} -> print("#{ended.span.name} #{cents}")
+      :empty -> print("nothing was measured")
+    end
+  end
+end

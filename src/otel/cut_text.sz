@@ -1,0 +1,66 @@
+mod CutText do
+  # At most `most` bytes, cut at the end of a letter.
+  pub fn within(text: String, most: Int) :: String do
+    if (String.byte_size(text) <= most), do: text, else: String.slice(text, 0, start_of(text, Int.max(0, most)))
+  end
+
+  fn start_of(text: String, at: Int, tries: Int = 3) :: Int do
+    if (at <= 0 or tries == 0 or not following?(text, at)), do: at, else: start_of(text, at - 1, tries: tries - 1)
+  end
+
+  fn following?(text: String, at: Int) :: Bool, do: (String.byte_at(text, at) &&& 192) == 128
+
+  # Replaces each invalid byte with U+FFFD, because a collector may refuse a whole batch for one.
+  pub fn clean(text: String) :: String do
+    case bad_from(text, 0) do
+      nil -> text
+      at -> rest(text, at, String.slice(text, 0, at))
+    end
+  end
+
+  fn rest(text: String, at: Int, sink made: String) :: String do
+    let replaced = String.appended(made, "�")
+
+    case bad_from(text, at + 1) do
+      nil -> String.appended(replaced, String.slice(text, at + 1, String.byte_size(text) - at - 1))
+      next -> rest(text, next, String.appended(replaced, String.slice(text, at + 1, next - at - 1)))
+    end
+  end
+
+  fn bad_from(text: String, at: Int) :: Int? do
+    if (at >= String.byte_size(text)) do
+      nil
+    else
+      let size = letter(text, at, String.byte_at(text, at))
+
+      if (size == 0), do: at, else: bad_from(text, at + size)
+    end
+  end
+
+  # The size of the letter that starts here, or 0 when it is invalid (RFC 3629, section 4).
+  fn letter(text: String, at: Int, first: Int) :: Int do
+    cond do
+      first < 128 -> 1
+      Int.between?(first, 194, 223) -> if (tail?(text, at + 1, 128, 191)), do: 2, else: 0
+      first == 224 -> three(text, at, 160, 191)
+      first == 237 -> three(text, at, 128, 159)
+      Int.between?(first, 225, 239) -> three(text, at, 128, 191)
+      first == 240 -> four(text, at, 144, 191)
+      Int.between?(first, 241, 243) -> four(text, at, 128, 191)
+      first == 244 -> four(text, at, 128, 143)
+      true -> 0
+    end
+  end
+
+  fn three(text: String, at: Int, low: Int, high: Int) :: Int do
+    if (tail?(text, at + 1, low, high) and tail?(text, at + 2, 128, 191)), do: 3, else: 0
+  end
+
+  fn four(text: String, at: Int, low: Int, high: Int) :: Int do
+    if (three(text, at, low, high) == 3 and tail?(text, at + 3, 128, 191)), do: 4, else: 0
+  end
+
+  fn tail?(text: String, at: Int, low: Int, high: Int) :: Bool do
+    at < String.byte_size(text) and Int.between?(String.byte_at(text, at), low, high)
+  end
+end

@@ -1,0 +1,54 @@
+from std.os import { Counter, Mailbox, Processes }
+
+# Questions to a Keeper always have a limit: if it died, the next one does not know who is waiting.
+mod Asking do
+  fn answer_ms() :: Int, do: 2000
+
+  pub fn now() :: Int, do: Post.now()
+
+  pub fn flushed(box: Pid(Keeper.Message), within_ms: Int) :: :ok do
+    let answer: Mailbox(:ok) = Mailbox.open()
+
+    Processes.post(box, {:flush, Mailbox.pid(answer)})
+    let _ = Mailbox.take(answer, Int.max(0, within_ms))
+
+    Mailbox.close(answer)
+  end
+
+  pub fn failure(box: Pid(Keeper.Message)) :: String do
+    let answer: Mailbox(String) = Mailbox.open()
+
+    Processes.post(box, {:report, Mailbox.pid(answer)})
+    told(answer, answer_ms())
+  end
+
+  pub fn closed(box: Pid(Keeper.Message), within_ms: Int) :: String do
+    let answer: Mailbox(String) = Mailbox.open()
+    let within = Int.max(0, within_ms)
+
+    Processes.post(box, {:close, now() + within, Mailbox.pid(answer)})
+    told(answer, within + answer_ms())
+  end
+
+  fn told(sink answer: Mailbox(String), ms: Int) :: String do
+    let told = case Mailbox.take(answer, ms) do
+      {:value, why} -> why
+      :empty -> "nobody answered"
+    end
+
+    Mailbox.close(answer)
+    told
+  end
+
+  pub fn until_zero(open: Counter, until: Int) :: :ok do
+    if (Counter.value(open) <= 0 or now() >= until) do
+      :ok
+    else
+      let quiet: Mailbox(Bool) = Mailbox.open()
+      let _ = Mailbox.take(quiet, 2)
+
+      Mailbox.close(quiet)
+      until_zero(open, until)
+    end
+  end
+end

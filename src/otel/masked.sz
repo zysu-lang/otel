@@ -1,0 +1,11 @@
+from std.text import { Hex }
+from std.crypto import { Hmac }
+
+# The same word for the same text: the start of an HMAC-SHA256. Without the key nobody can check a guess.
+mod Masked do
+  pub fn text(key: String, value: String) :: String do
+    let whole = Hmac.sha256(Binary.from_string(key), Binary.from_string(value))
+
+    "~" <> String.slice(Hex.encode(whole), 0, 16)
+  end
+end

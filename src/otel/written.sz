@@ -1,0 +1,87 @@
+# As OTEL_ variables have it: "key1=value1,key2=value2" with percent-encoding.
+mod Written do
+  pub type Pair = {String, String}
+
+  pub fn pairs(text: String?) :: [Pair] do
+    let all = if (text == nil), do: [], else: String.split(text, ",")
+
+    List.flat_map(all, fn one ->
+      case String.split_once(one, "=") do
+        nil -> []
+        {name, _} when String.trim(name) == "" -> []
+        {name, value} -> [{decoded(String.trim(name)), decoded(String.trim(value))}]
+      end
+    end)
+  end
+
+  pub fn name(pair: Pair) :: String do
+    let {name, _} = pair
+
+    copy name
+  end
+
+  pub fn last(pairs: [Pair], wanted: String) :: String? do
+    case List.last(List.filter(pairs, fn pair -> name(pair) == wanted end)) do
+      nil -> nil
+      {_, value} -> value
+    end
+  end
+
+  # Whether HTTP allows it as a header (RFC 9110, sections 5.1 and 5.5).
+  pub fn header?(pair: Pair) :: Bool do
+    let {name, value} = pair
+
+    name != "" and every?(name, 0, fn byte -> of_name?(byte) end) and every?(value, 0, fn byte ->
+      byte == 9 or (byte >= 32 and byte != 127)
+    end)
+  end
+
+  fn every?(text: String, at: Int, good: (Int) -> Bool) :: Bool do
+    cond do
+      at == String.byte_size(text) -> true
+      not good(String.byte_at(text, at)) -> false
+      true -> every?(text, at + 1, good)
+    end
+  end
+
+  fn of_name?(byte: Int) :: Bool do
+    let letter = Int.between?(byte, 65, 90) or Int.between?(byte, 97, 122) or Int.between?(byte, 48, 57)
+
+    letter or String.contains?("!#$%&'*+-.^_`|~", String.from_byte(byte))
+  end
+
+  fn decoded(text: String, at: Int = 0, sink made: String = "") :: String do
+    if (at >= String.byte_size(text)) do
+      made
+    else
+      let octet = octet(text, at)
+
+      if (octet == nil) do
+        decoded(text, at: at + 1, made: String.byte_appended(made, String.byte_at(text, at)))
+      else
+        decoded(text, at: at + 3, made: String.byte_appended(made, octet))
+      end
+    end
+  end
+
+  fn octet(text: String, at: Int) :: Int? do
+    if (String.byte_at(text, at) != 37 or at + 2 >= String.byte_size(text)) do
+      nil
+    else
+      case {digit(String.byte_at(text, at + 1)), digit(String.byte_at(text, at + 2))} do
+        {-1, _} -> nil
+        {_, -1} -> nil
+        {high, low} -> high * 16 + low
+      end
+    end
+  end
+
+  fn digit(byte: Int) :: Int do
+    cond do
+      Int.between?(byte, 48, 57) -> byte - 48
+      Int.between?(byte, 65, 70) -> byte - 55
+      Int.between?(byte, 97, 102) -> byte - 87
+      true -> -1
+    end
+  end
+end

@@ -1,0 +1,74 @@
+# Reads an ExportTraceServiceResponse, which may refuse some spans with a status of 200.
+mod ExportAnswer do
+  # An answer that cannot be read counts as none refused.
+  pub fn refused(body: Binary) :: Int do
+    case field(body, 0, Binary.size(body), 1) do
+      {:inside, start, stop} ->
+        case field(body, start, stop, 1) do
+          {:number, count} -> Int.max(0, count)
+          _ -> 0
+        end
+
+      _ -> 0
+    end
+  end
+
+  type Found = {:number, Int} | {:inside, Int, Int} | :none
+
+  fn field(body: Binary, at: Int, until: Int, wanted: Int) :: Found do
+    with {:ok, tag, next} <- varint(body, at, until) do
+      let found = case tag &&& 7 do
+        0 -> number(body, next, until)
+        1 -> all_there(next, 8, until)
+        2 -> sized(body, next, until)
+        5 -> all_there(next, 4, until)
+        _ -> :none
+      end
+
+      case found do
+        :none -> :none
+        _ when tag >>> 3 == wanted -> found
+        {:inside, _, ends} -> field(body, ends, until, wanted)
+        {:number, _} -> after_number(body, next, until, wanted)
+      end
+    else
+      :none -> :none
+    end
+  end
+
+  fn all_there(at: Int, size: Int, until: Int) :: Found do
+    if (size <= until - at), do: {:inside, at, at + size}, else: :none
+  end
+
+  fn number(body: Binary, at: Int, until: Int) :: Found do
+    case varint(body, at, until) do
+      {:ok, value, _} -> {:number, value}
+      :none -> :none
+    end
+  end
+
+  fn after_number(body: Binary, at: Int, until: Int, wanted: Int) :: Found do
+    case varint(body, at, until) do
+      {:ok, _, next} -> field(body, next, until, wanted)
+      :none -> :none
+    end
+  end
+
+  fn sized(body: Binary, at: Int, until: Int) :: Found do
+    case varint(body, at, until) do
+      {:ok, size, next} when size >= 0 and size <= until - next -> {:inside, next, next + size}
+      _ -> :none
+    end
+  end
+
+  fn varint(body: Binary, at: Int, until: Int, shift: Int = 0, made: Int = 0) :: {:ok, Int, Int} | :none do
+    if (at >= until or shift > 63) do
+      :none
+    else
+      let octet = UInt8.to_int(Binary.at(body, at))
+      let more = made ||| ((octet &&& 127) <<< shift)
+
+      if (octet < 128), do: {:ok, more, at + 1}, else: varint(body, at + 1, until, shift: shift + 7, made: more)
+    end
+  end
+end

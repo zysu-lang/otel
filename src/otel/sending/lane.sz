@@ -1,0 +1,27 @@
+from std.os import { Loan, Mailbox, Processes }
+
+# A Keeper with its queue, for one destination. Spans and lines have one each, so that large lines push no span out.
+mod Lane do
+  pub struct
+    box: Pid(Keeper.Message),
+    queue: Queue,
+    # Tells the Keeper when nobody can send to it any more.
+    loan: Loan
+
+  pub fn opened(shape: Keeper.Shape) :: Lane do
+    let held: Mailbox(Keeper.Message) = Mailbox.open()
+    let box = Mailbox.pid(held)
+    let queue = Queue.new(shape.most, shape.most_bytes, what: shape.what)
+    let keeper = Keeper.shaped(shape, box, queue)
+    let _ = spawn fn -> Keeper.watched(held, keeper) end
+
+    %Lane{box: box, queue: queue, loan: Loan.telling(box, :gone)}
+  end
+
+  pub fn given(lane: Lane, item: Item.Item) :: :ok do
+    let bytes = Item.size(item)
+
+    if (Queue.entered?(lane.queue, bytes)), do: Processes.post(lane.box, {:ended, item, bytes})
+    :ok
+  end
+end

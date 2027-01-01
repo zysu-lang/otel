@@ -1,0 +1,371 @@
+from std.text import { Base64 }
+from std.net.http import { Http }
+from otel.wire import { LineText }
+from std.io import { Console, Log }
+from std.net.tls import { TlsConfig }
+from std.os import { Counter, Mailbox, Process, Random }
+from otel.sending import { Asking, Gatherer, Keeper, Lane, Post, Queue }
+
+mod Otel do
+  # `url` is the whole address, with its path. A batch goes when it has `batch` spans, or `delay_ms` after its first
+  # one, and is tried for at most `send_ms`. At most `queue` spans and `queue_bytes` bytes wait: what does not fit is
+  # lost, and counted.
+  pub struct Settings do
+    service: String
+    records: Sample.Records
+    url: String = "http://localhost:4318/v1/traces"
+    hidden headers: [{String, String}] = []
+    # Asked before each batch, instead of `headers`, for a token that changes. On an error the batch is lost.
+    hidden headers_from: (() -> Result([{String, String}], String))? = nil
+    # For a collector with its own certificate: see `Tls.with_roots`. nil uses the roots of the system.
+    tls: TlsConfig? = nil
+    # Why nothing may be sent, or "". Set by `Otel.from_env` for a certificate that it cannot read.
+    refusal: String = ""
+    resource: [{String, String}] = []
+    compress: Bool = false
+    batch: Int = 512
+    delay_ms: Int = 5000
+    send_ms: Int = 10000
+    queue: Int = 2048
+    queue_bytes: Int = 16777216
+    attributes: Int = 128
+    value_bytes: Int = 4096
+    # The log lines go to the collector, to standard error as JSON, or both, each with its own queue of the same size.
+    logs: :none | :sent | :printed | :both = :none
+    # `logs_url` defaults to `url` with /v1/logs. On the same host the lines use the headers and the certificate of the
+    # traces. Another host needs its own: a key is never sent where it was not meant to go.
+    logs_url: String? = nil
+    hidden logs_headers: [{String, String}] = []
+    logs_tls: TlsConfig? = nil
+    logs_refusal: String = ""
+    least: Log.Level = :info
+    line_bytes: Int = 65536
+    # `key` makes the words that stand for people: keep it secret and constant. `unmarked: :hidden` also hides every
+    # text without a mark. See Guard.
+    hidden key: String = ""
+    unmarked: :shown | :hidden = :shown
+    # Keeps each request together until it ends. On by default with `logs:`.
+    whole: Whole? = nil
+  end
+
+  # `failed` sends every request that fails, and `slow_ms` every one that takes that long, whatever `records` says. So
+  # every request is kept until it ends, within `spans` spans and lines, and `bytes` bytes.
+  pub struct Whole do
+    failed: Bool = false
+    slow_ms: Int? = nil
+    spans: Int = 100000
+    bytes: Int = 67108864
+  end
+
+  # `full` found no room, `refused` were not taken by the collector, and `lost` is both. `failure` is of the last batch.
+  pub struct Report do
+    sent: Int
+    waiting: Int
+    lost: Int
+    full: Int
+    refused: Int
+    failure: String
+  end
+
+  pub struct
+    tracer: Tracer,
+    box: Pid(Keeper.Message),
+    queue: Queue,
+    logs: [Lane] = [],
+    whole: [Gatherer.Place] = [],
+    guard: Guard,
+    line_bytes: Int
+
+  # Does not wait for the collector, and works without one: an error is about the settings.
+  pub fn open(settings: Settings) :: Result(Otel, String) do
+    case wrong(settings) do
+      nil -> {:ok, opened(settings)}
+      why -> {:error, why}
+    end
+  end
+
+  fn wrong(s: Settings) :: String? do
+    let sizes = [s.batch, s.delay_ms, s.send_ms, s.queue, s.queue_bytes]
+
+    cond do
+      s.service == "" -> "service: is empty"
+      not good_url?(s.url) -> "url: is not an address of http or https, as http://localhost:4318/v1/traces"
+      List.any?(sizes, fn one -> one < 1 end) -> "batch, delay_ms, send_ms, queue and queue_bytes: are 1 or more"
+      s.batch > s.queue -> "batch: is more than queue:, so no batch would ever be full"
+      s.attributes < 0 or s.value_bytes < 0 -> "attributes and value_bytes: are 0 or more"
+      s.line_bytes < 1 -> "line_bytes: is 1 or more"
+      not good_url?(logs_url(s)) -> "logs_url: is not an address of http or https, as http://localhost:4318/v1/logs"
+      not ends_well?(s) -> "logs_url: is needed, for url: does not end with /v1/traces"
+      s.whole != nil and not good_whole?(s.whole) -> "whole: spans, bytes and slow_ms are 1 or more"
+      true -> nil
+    end
+  end
+
+  fn ends_well?(s: Settings) :: Bool do
+    s.logs == :none or s.logs == :printed or s.logs_url != nil or String.ends_with?(s.url, "/v1/traces")
+  end
+
+  fn good_whole?(whole: Whole?) :: Bool do
+    case whole do
+      nil -> true
+
+      one ->
+        let slow = one.slow_ms
+
+        one.spans > 0 and one.bytes > 0 and (slow == nil or slow > 0)
+    end
+  end
+
+  pub fn good_url?(url: String) :: Bool do
+    case Http.parse_url(url) do
+      {:ok, _} -> true
+      {:error, _} -> false
+    end
+  end
+
+  fn opened(settings: Settings) :: Otel do
+    let spans = Lane.opened(
+      shape(
+        settings,
+        "spans",
+        %Post{
+          url: settings.url,
+          headers: settings.headers,
+          compress: settings.compress,
+          tls: settings.tls,
+          fresh: settings.headers_from,
+          refusal: settings.refusal
+        }
+      )
+    )
+    let logs = if (settings.logs == :none) do
+      []
+    else
+      let place = logs_url(settings)
+      let same = same_host?(place, settings.url)
+      let post = %Post{
+        url: place,
+        headers: if (same and settings.logs_headers == []), do: settings.headers, else: settings.logs_headers,
+        compress: settings.compress,
+        tls: if (same and settings.logs_tls == nil), do: settings.tls, else: settings.logs_tls,
+        fresh: if (same and settings.logs_headers == []), do: settings.headers_from, else: nil,
+        refusal: if (same and settings.logs_refusal == ""), do: settings.refusal, else: settings.logs_refusal
+      }
+
+      # One process and one queue each, so that printing never waits for the collector.
+      let sent = if (settings.logs == :printed), do: [], else: [Lane.opened(shape(settings, "lines", post))]
+      let printed = if (settings.logs == :sent) do
+        []
+      else
+        [Lane.opened(shape(settings, "printed lines", %Post{post | printed: true}))]
+      end
+
+      sent ++ printed
+    end
+    let whole = gathered(settings, spans, logs)
+    let guard = %Guard{
+      key: if (settings.key == ""), do: chance(), else: settings.key,
+      strict: settings.unmarked == :hidden
+    }
+    let receiver = %Receiver{
+      place: {:lane, spans},
+      attributes: settings.attributes,
+      value_bytes: settings.value_bytes,
+      ids: SpanIds.new(),
+      open: Counter.new(),
+      lines: List.map(logs, fn lane ->
+        %Receiver.Lines{to: {:lane, lane}, least: settings.least, most: settings.line_bytes, guard: guard}
+      end),
+      whole: whole
+    }
+
+    %Otel{
+      tracer: %Tracer{records: settings.records, receiver: receiver},
+      box: spans.box,
+      queue: spans.queue,
+      logs: logs,
+      whole: whole,
+      guard: guard,
+      line_bytes: settings.line_bytes
+    }
+  end
+
+  fn chance() :: String do
+    case Random.bytes(16) do
+      nil -> raise(:no_chance, "the system gave no random octets")
+      bytes -> Base64.encode(bytes)
+    end
+  end
+
+  fn shape(s: Settings, what: String, post: Post) :: Keeper.Shape do
+    let delay = if (post.printed), do: Int.min(100, s.delay_ms), else: s.delay_ms
+
+    %Keeper.Shape{
+      what: what,
+      post: post,
+      resource: resource(s),
+      # The limit in bytes fills long before `most`, so print small batches often.
+      batch: if (post.printed), do: Int.min(32, s.batch), else: s.batch,
+      delay_ms: delay,
+      send_ms: s.send_ms,
+      most: s.queue,
+      most_bytes: s.queue_bytes
+    }
+  end
+
+  fn same_host?(one: String, other: String) :: Bool do
+    case {Http.parse_url(one), Http.parse_url(other)} do
+      {{:ok, a}, {:ok, b}} -> {a.scheme, a.host, a.port} == {b.scheme, b.host, b.port}
+      _ -> false
+    end
+  end
+
+  fn logs_url(s: Settings) :: String do
+    let own = s.logs_url
+
+    cond do
+      own != nil -> own
+      String.ends_with?(s.url, "/v1/traces") -> String.slice(s.url, 0, String.byte_size(s.url) - 6) <> "logs"
+      true -> s.url
+    end
+  end
+
+  fn gathered(s: Settings, spans: Lane, logs: [Lane]) :: [Gatherer.Place] do
+    let asked = s.whole
+    let own = if (asked == nil), do: %Whole{}, else: asked
+
+    if (asked == nil and s.logs == :none) do
+      []
+    else
+      let box: Mailbox(Gatherer.Message) = Mailbox.open()
+      let bare = %Gatherer.Place{
+        box: Mailbox.pid(box),
+        held: Counter.new(),
+        held_bytes: Counter.new(),
+        most: own.spans,
+        most_bytes: own.bytes,
+        left_out: Counter.new(),
+        failed: own.failed,
+        slow_ms: own.slow_ms,
+        spans: spans,
+        lines: logs,
+        loan: []
+      }
+
+      [Gatherer.opened(bare, box)]
+    end
+  end
+
+  # The first value of a name is kept, so the program cannot replace `service.name`.
+  fn resource(settings: Settings) :: [{String, Span.Value}] do
+    let own = [
+      {"service.name", settings.service},
+      {"telemetry.sdk.name", "otel"},
+      {"telemetry.sdk.language", "zysu"},
+      {"telemetry.sdk.version", "0.3.1"}
+    ]
+
+    List.map(own ++ List.reverse(settings.resource), fn one ->
+      let {name, value} = one
+
+      {copy name, {:text, copy value}}
+    end)
+  end
+
+  # Waits until everything that ended was sent or lost, for at most `within_ms`.
+  pub fn flush(otel: Otel, within_ms: Int) :: :ok, do: Tracer.flush(otel.tracer, within_ms)
+
+  # `sent`, `waiting` and `lost` always add up to the spans that ended, but for requests that are still kept whole.
+  pub fn report(otel: Otel) :: Report do
+    # The answer comes after everything that ended before the call, even in processes that died.
+    let failure = Asking.failure(otel.box)
+
+    reported(otel.queue, failure)
+  end
+
+  # Of the lines that go to the collector, or that are printed with :printed.
+  pub fn logs_report(otel: Otel) :: Report? do
+    case otel.logs do
+      [lane | _] -> reported(lane.queue, Asking.failure(lane.box))
+      [] -> nil
+    end
+  end
+
+  # Of the lines that are printed.
+  pub fn printed_report(otel: Otel) :: Report? do
+    case List.find(otel.logs, fn lane -> lane.queue.what == "printed lines" end) do
+      nil -> nil
+      lane -> reported(lane.queue, Asking.failure(lane.box))
+    end
+  end
+
+  # {kept until their requests end, left out because there was no room}
+  pub fn kept(otel: Otel) :: {Int, Int} do
+    case otel.whole do
+      [place | _] -> {Counter.value(place.held), Counter.value(place.left_out)}
+      [] -> {0, 0}
+    end
+  end
+
+  fn reported(queue: Queue, failure: String) :: Report do
+    let sum = Queue.sum(queue)
+
+    %Report{
+      sent: sum.sent,
+      waiting: sum.waiting,
+      lost: sum.full + sum.refused,
+      full: sum.full,
+      refused: sum.refused,
+      failure: failure
+    }
+  end
+
+  # Sends what waits, for at most `within_ms`, and stops. What ends later is lost.
+  pub fn close(otel: Otel, within_ms: Int) :: Report do
+    let until = Asking.now() + within_ms
+    let left = fn -> Int.max(0, until - Asking.now()) end
+
+    List.each(otel.whole, fn place -> Gatherer.looked(place, true, left()) end)
+    # The lane that prints comes first, because it never waits.
+    List.each(List.reverse(otel.logs), fn lane ->
+      let _ = Asking.closed(lane.box, left() / 2)
+
+      Queue.close(lane.queue)
+    end)
+    let failure = Asking.closed(otel.box, left())
+
+    Queue.close(otel.queue)
+    reported(otel.queue, failure)
+  end
+
+  # For `Log.configure(records: ...)`: sends the events of `Log` with the trace and the marks of their request. Without
+  # `logs:` they go to standard error at once.
+  pub fn records(otel: Otel) :: (Log.Record) -> :ok do
+    let receiver = otel.tracer.receiver
+    let whole = otel.whole
+    let guard = otel.guard
+    let most = otel.line_bytes
+
+    fn record ->
+      let line = Line.of(record, guard, most, receiver.attributes, receiver.value_bytes)
+
+      case {receiver.lines, whole} do
+        {[_ | _], _} -> Receiver.heard(receiver, line, record.mark)
+
+        {_, [place | _]} when record.mark != 0 ->
+          Console.error(LineText.of(Gatherer.known(place, line, record.mark, 100)))
+
+        _ -> Console.error(LineText.of(line))
+      end
+    end
+  end
+
+  # Applies the OTEL_ variables. Also gives a message for each one that was ignored.
+  pub fn from_env(settings: Settings) :: {Settings, [String]} do
+    over(settings, fn name -> Process.env(name) end)
+  end
+
+  pub fn over(settings: Settings, find: (String) -> String?) :: {Settings, [String]} do
+    Environment.over(settings, find)
+  end
+end

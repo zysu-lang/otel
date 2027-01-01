@@ -1,0 +1,52 @@
+from std.io import { Console }
+from otel import { Line, Span }
+from std.os import { Processes }
+from std.net.http import { HttpClient }
+from otel.wire import { LineMessage, LineText, SpanMessage }
+
+# The only process that talks to the collector or prints. The Keeper kills and replaces it when a batch takes too long.
+mod Sender do
+  pub type Batch = {:batch, Int, [Item.Item], Int}
+
+  pub struct
+    post: Post,
+    resource: [{String, Span.Value}],
+    to: Pid(Keeper.Message)
+
+  pub fn started(sender: Sender) :: :ok receives Batch do
+    var client = Post.client(sender.post)
+
+    sending(sender, &client)
+  end
+
+  fn sending(sender: Sender, inout client: HttpClient) :: :ok receives Batch do
+    receive do
+      {:batch, number, items, until} ->
+        let {spans, lines} = parted(items, [], [])
+
+        let answer: Post.Sent = if (not sender.post.printed) do
+          let body = case spans do
+            [] -> LineMessage.batch(lines, sender.resource)
+            _ -> SpanMessage.batch(spans, sender.resource)
+          end
+
+          Post.delivered(&client, sender.post, body, until)
+        else
+          # One write for the whole batch: one for each line would be slower than a program that logs a lot.
+          if (lines != []), do: Console.error(String.join(List.map(lines, fn one -> LineText.of(one) end), "\n"))
+          {:ok, 0}
+        end
+
+        Processes.post(sender.to, {:answered, number, answer})
+        sending(sender, &client)
+    end
+  end
+
+  fn parted(items: [Item.Item], sink spans: [Span.Ended], sink lines: [Line]) :: {[Span.Ended], [Line]} do
+    case items do
+      [] -> {spans, lines}
+      [{:span, ended} | rest] -> parted(rest, [ended | spans], lines)
+      [{:line, line} | rest] -> parted(rest, spans, [line | lines])
+    end
+  end
+end

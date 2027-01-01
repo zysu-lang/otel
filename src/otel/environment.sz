@@ -1,0 +1,330 @@
+from std.io import { File, IoError }
+from std.net.tls import { Tls, TlsConfig }
+
+# An empty variable counts as missing, as the specification of OpenTelemetry says.
+mod Environment do
+  struct Read do
+    settings: Otel.Settings
+    faults: [String] = []
+  end
+
+  pub fn over(settings: Otel.Settings, find: (String) -> String?) :: {Otel.Settings, [String]} do
+    let found = fn name: String -> given(find(name)) end
+    let read = %Read{settings: settings}
+      |> service(found)
+      |> address(found)
+      |> logs_address(found)
+      |> transport(found)
+      |> logs_transport(found)
+      |> proven(found)
+      |> sizes(found)
+      |> sampler(found)
+      |> fitting(settings, found)
+
+    {read.settings, List.reverse(read.faults)}
+  end
+
+  fn given(value: String?) :: String? do
+    case value do
+      nil -> nil
+      text when String.trim(text) == "" -> nil
+      text -> String.trim(text)
+    end
+  end
+
+  fn wrong(sink read: Read, name: String, value: String) :: Read do
+    %Read{read | faults: ["#{name} has no good value, and changes nothing: #{value}" | read.faults]}
+  end
+
+  fn service(sink read: Read, find: (String) -> String?) :: Read do
+    let pairs = Written.pairs(find("OTEL_RESOURCE_ATTRIBUTES"))
+    let named = Written.last(pairs, "service.name")
+    let own = find("OTEL_SERVICE_NAME")
+    let service = if (own != nil), do: own, else: named
+    let s = read.settings
+    let more = List.filter(pairs, fn pair -> Written.name(pair) != "service.name" end)
+
+    %Read{
+      read | settings: %Otel.Settings{
+        s | service: if (service == nil), do: s.service, else: service,
+        resource: s.resource ++ more
+      }
+    }
+  end
+
+  # The address for traces is used as it is. The general one gets /v1/traces.
+  fn address(sink read: Read, find: (String) -> String?) :: Read do
+    let own = find("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+    let base = find("OTEL_EXPORTER_OTLP_ENDPOINT")
+
+    cond do
+      own != nil -> addressed(read, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", own)
+      base == nil -> read
+      String.ends_with?(base, "/") -> addressed(read, "OTEL_EXPORTER_OTLP_ENDPOINT", base <> "v1/traces")
+      true -> addressed(read, "OTEL_EXPORTER_OTLP_ENDPOINT", base <> "/v1/traces")
+    end
+  end
+
+  fn logs_address(sink read: Read, find: (String) -> String?) :: Read do
+    let own = find("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+    let base = find("OTEL_EXPORTER_OTLP_ENDPOINT")
+    let asked = cond do
+      own != nil -> {"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", own}
+      base == nil -> {"", ""}
+      String.ends_with?(base, "/") -> {"OTEL_EXPORTER_OTLP_ENDPOINT", base <> "v1/logs"}
+      true -> {"OTEL_EXPORTER_OTLP_ENDPOINT", base <> "/v1/logs"}
+    end
+    let {name, url} = asked
+    let s = read.settings
+
+    cond do
+      name == "" -> read
+      Otel.good_url?(url) -> %Read{read | settings: %Otel.Settings{s | logs_url: url}}
+      own == nil -> read
+      true -> wrong(read, name, "it is not an address of http or https")
+    end
+  end
+
+  fn logs_transport(sink read: Read, find: (String) -> String?) :: Read do
+    let own = find("OTEL_EXPORTER_OTLP_LOGS_HEADERS")
+    let general = find("OTEL_EXPORTER_OTLP_HEADERS")
+    let text = if (own == nil), do: general, else: own
+
+    if (text == nil) do
+      read
+    else
+      let headers = Written.pairs(text)
+      let s = read.settings
+
+      cond do
+        good_headers?(headers) -> %Read{read | settings: %Otel.Settings{s | logs_headers: headers}}
+        own == nil -> read
+        true -> wrong(read, "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "it is not name=value, or has what no header may have")
+      end
+    end
+  end
+
+  fn good_headers?(headers: [{String, String}]) :: Bool do
+    headers != [] and List.all?(headers, fn one -> Written.header?(one) end)
+  end
+
+  # If the certificate cannot be read nothing is sent: another one would prove less than what was asked.
+  fn proven(sink read: Read, find: (String) -> String?) :: Read do
+    let traces = either(find, "CERTIFICATE")
+    let own = find("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE")
+    let general = find("OTEL_EXPORTER_OTLP_CERTIFICATE")
+    let first = case traces do
+      nil -> read
+      {name, place} -> with_roots(read, name, place, true)
+    end
+
+    cond do
+      own != nil -> with_roots(first, "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", own, false)
+      general != nil -> with_roots(first, "OTEL_EXPORTER_OTLP_CERTIFICATE", general, false)
+      true -> first
+    end
+  end
+
+  fn with_roots(sink read: Read, name: String, place: String, traces: Bool) :: Read do
+    let s = read.settings
+
+    case roots(place) do
+      {:ok, tls} ->
+        %Read{read | settings: if (traces) do
+          %Otel.Settings{s | tls: tls, refusal: ""}
+        else
+          %Otel.Settings{s | logs_tls: tls, logs_refusal: ""}
+        end}
+
+      {:error, why} ->
+        let refusal = "#{name} has no good certificate, so nothing is sent: #{why}"
+        let told = if (List.member?(read.faults, refusal)), do: read.faults, else: [refusal | read.faults]
+
+        %Read{
+          faults: told,
+          settings: if (traces) do
+            %Otel.Settings{s | refusal: refusal}
+          else
+            %Otel.Settings{s | logs_refusal: refusal}
+          end
+        }
+    end
+  end
+
+  fn roots(place: String) :: Result(TlsConfig, String) do
+    case File.read_binary(place) do
+      {:error, why} ->
+        {:error, IoError.show(why)}
+
+      {:ok, pem} ->
+        case Tls.client() do
+          {:error, why} -> {:error, "#{why}"}
+
+          {:ok, bare} ->
+            case Tls.with_roots(bare, pem) do
+              {:ok, tls} -> {:ok, tls}
+              {:error, _} -> {:error, "#{place} has no certificate in PEM"}
+            end
+        end
+    end
+  end
+
+  # The fault does not show the URL, which may hold a password.
+  fn addressed(sink read: Read, name: String, url: String) :: Read do
+    let s = read.settings
+
+    if (Otel.good_url?(url)) do
+      %Read{read | settings: %Otel.Settings{s | url: url}}
+    else
+      wrong(read, name, "it is not an address of http or https")
+    end
+  end
+
+  fn either(find: (String) -> String?, last: String) :: {String, String}? do
+    let own = "OTEL_EXPORTER_OTLP_TRACES_" <> last
+    let general = "OTEL_EXPORTER_OTLP_" <> last
+
+    case {find(own), find(general)} do
+      {nil, nil} -> nil
+      {nil, value} -> {general, if (value == nil), do: "", else: value}
+      {value, _} -> {own, if (value == nil), do: "", else: value}
+    end
+  end
+
+  fn transport(sink read: Read, find: (String) -> String?) :: Read do
+    let headed = case either(find, "HEADERS") do
+      nil -> read
+      {name, text} -> with_headers(read, name, text)
+    end
+    let pressed = case either(find, "COMPRESSION") do
+      nil -> headed
+      {name, text} -> compressed(headed, name, String.lower(text))
+    end
+
+    case either(find, "PROTOCOL") do
+      nil -> pressed
+      {_, "http/protobuf"} -> pressed
+      {name, text} -> wrong(pressed, name, "#{text}; only http/protobuf is here")
+    end
+  end
+
+  # A header that HTTP does not allow would make every batch fail. The fault does not show it, because it may be a key.
+  fn with_headers(sink read: Read, name: String, text: String) :: Read do
+    let headers = Written.pairs(text)
+    let s = read.settings
+
+    if (good_headers?(headers)) do
+      %Read{read | settings: %Otel.Settings{s | headers: headers}}
+    else
+      wrong(read, name, "it is not name=value, or has what no header may have")
+    end
+  end
+
+  fn compressed(sink read: Read, name: String, text: String) :: Read do
+    let s = read.settings
+
+    case text do
+      "gzip" -> %Read{read | settings: %Otel.Settings{s | compress: true}}
+      "none" -> %Read{read | settings: %Otel.Settings{s | compress: false}}
+      _ -> wrong(read, name, text)
+    end
+  end
+
+  type Put = (Otel.Settings, Int) -> Otel.Settings
+
+  fn sizes(sink read: Read, find: (String) -> String?) :: Read do
+    let timed = case either(find, "TIMEOUT") do
+      nil -> read
+      {name, text} -> number(read, name, text, 1, fn s, n -> %Otel.Settings{s | send_ms: n} end)
+    end
+    let all: [{String, Int, Put}] = [
+      {"OTEL_BSP_SCHEDULE_DELAY", 1, fn s, n -> %Otel.Settings{s | delay_ms: n} end},
+      {"OTEL_BSP_MAX_QUEUE_SIZE", 1, fn s, n -> %Otel.Settings{s | queue: n} end},
+      {"OTEL_BSP_MAX_EXPORT_BATCH_SIZE", 1, fn s, n -> %Otel.Settings{s | batch: n} end},
+      {"OTEL_ATTRIBUTE_COUNT_LIMIT", 0, fn s, n -> %Otel.Settings{s | attributes: n} end},
+      {"OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", 0, fn s, n -> %Otel.Settings{s | attributes: n} end},
+      {"OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", 0, fn s, n -> %Otel.Settings{s | value_bytes: n} end},
+      {"OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", 0, fn s, n -> %Otel.Settings{s | value_bytes: n} end}
+    ]
+
+    List.reduce(all, timed, fn one, done ->
+      let {name, least, put} = one
+      let text = find(name)
+
+      if (text == nil), do: done, else: number(done, name, text, least, put)
+    end)
+  end
+
+  fn number(sink read: Read, name: String, text: String, least: Int, put: Put) :: Read do
+    case String.to_int(text) do
+      n when n != nil and n >= least and n <= 2147483647 -> %Read{read | settings: put(read.settings, n)}
+      _ -> wrong(read, name, text)
+    end
+  end
+
+  fn sampler(sink read: Read, find: (String) -> String?) :: Read do
+    let chosen = case find("OTEL_TRACES_SAMPLER") do
+      nil -> read
+      text -> sampled(read, String.lower(text), find("OTEL_TRACES_SAMPLER_ARG"))
+    end
+    let off = find("OTEL_SDK_DISABLED")
+
+    if (off == nil) do
+      chosen
+    else
+      case String.lower(off) do
+        "true" -> records(chosen, Sample.none())
+        "false" -> chosen
+        _ -> wrong(chosen, "OTEL_SDK_DISABLED", "#{off}; it is true or false")
+      end
+    end
+  end
+
+  # A batch must not be larger than the queue, so then both variables are ignored.
+  fn fitting(sink read: Read, before: Otel.Settings, find: (String) -> String?) :: Read do
+    let s = read.settings
+    let names = List.filter(["OTEL_BSP_MAX_QUEUE_SIZE", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE"], fn one ->
+      find(one) != nil
+    end)
+
+    if (names == [] or s.batch <= s.queue) do
+      read
+    else
+      let why = "a batch of #{s.batch} is more than a queue of #{s.queue}"
+
+      wrong(
+        %Read{read | settings: %Otel.Settings{s | batch: before.batch, queue: before.queue}},
+        String.join(names, " and "),
+        why
+      )
+    end
+  end
+
+  fn sampled(sink read: Read, text: String, part: String?) :: Read do
+    case text do
+      "always_on" -> records(read, Sample.all())
+      "always_off" -> records(read, Sample.none())
+      "traceidratio" -> shared(read, part, fn ratio -> Sample.ratio(ratio) end)
+      "parentbased_always_on" -> records(read, Sample.as_parent(Sample.all()))
+      "parentbased_always_off" -> records(read, Sample.as_parent(Sample.none()))
+      "parentbased_traceidratio" -> shared(read, part, fn ratio -> Sample.as_parent(Sample.ratio(ratio)) end)
+      _ -> wrong(read, "OTEL_TRACES_SAMPLER", text)
+    end
+  end
+
+  fn shared(sink read: Read, part: String?, made: (Float) -> Sample.Records) :: Read do
+    let ratio = if (part == nil), do: 1.0, else: String.to_float(part)
+
+    if (ratio != nil and ratio >= 0.0 and ratio <= 1.0) do
+      records(read, made(ratio))
+    else
+      records(wrong(read, "OTEL_TRACES_SAMPLER_ARG", if (part == nil), do: "", else: part), made(1.0))
+    end
+  end
+
+  fn records(sink read: Read, records: Sample.Records) :: Read do
+    let s = read.settings
+
+    %Read{read | settings: %Otel.Settings{s | records: records}}
+  end
+end

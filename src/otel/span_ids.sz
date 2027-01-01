@@ -1,0 +1,66 @@
+from std.os import { Counter, Random }
+
+# Ids that nobody can guess: SipHash-2-4 of a counter, with one random key. Much faster than random bytes for each id.
+mod SpanIds do
+  pub struct
+    hidden first: Int,
+    hidden second: Int,
+    count: Counter
+
+  pub fn new() :: SpanIds do
+    case Random.bytes(16) do
+      nil -> raise(:no_chance, "the system gave no random octets")
+      key -> %SpanIds{first: word(key, 0), second: word(key, 8), count: Counter.new()}
+    end
+  end
+
+  fn word(bytes: Binary, at: Int) :: Int do
+    List.reduce(List.range(at, at + 8), 0, fn place, made ->
+      (made <<< 8) ||| UInt8.to_int(Binary.at(bytes, place))
+    end)
+  end
+
+  pub fn next(shared ids: SpanIds) :: Int do
+    let made = digest(ids.first, ids.second, Counter.add(ids.count, 1))
+
+    if (made == 0), do: next(ids), else: made
+  end
+
+  pub fn digest(first: Int, second: Int, word: Int) :: Int do
+    let size = 8 <<< 56
+    var a = first ^^^ 8317987319222330741
+    var b = second ^^^ 7237128888997146477
+    var c = first ^^^ 7816392313619706465
+    var d = second ^^^ 8387220255154660723 ^^^ word
+
+    rounds(&a, &b, &c, &d, 2)
+    a = a ^^^ word
+    d = d ^^^ size
+    rounds(&a, &b, &c, &d, 2)
+    a = a ^^^ size
+    c = c ^^^ 255
+    rounds(&a, &b, &c, &d, 4)
+    a ^^^ b ^^^ c ^^^ d
+  end
+
+  fn rounds(inout a: Int, inout b: Int, inout c: Int, inout d: Int, left: Int) :: :ok do
+    if (left == 0) do
+      :ok
+    else
+      a = a +% b
+      b = turned(b, 13) ^^^ a
+      a = turned(a, 32)
+      c = c +% d
+      d = turned(d, 16) ^^^ c
+      a = a +% d
+      d = turned(d, 21) ^^^ a
+      c = c +% b
+      b = turned(b, 17) ^^^ c
+      c = turned(c, 32)
+      rounds(&a, &b, &c, &d, left - 1)
+    end
+  end
+
+  # `>>>` copies the sign bit, so the mask removes it.
+  fn turned(x: Int, by: Int) :: Int, do: (x <<< by) ||| ((x >>> (64 - by)) &&& ((1 <<< by) - 1))
+end

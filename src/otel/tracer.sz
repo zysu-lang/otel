@@ -1,0 +1,81 @@
+from std.os import { Counter }
+from otel.sending import { Asking, Gatherer }
+
+mod Tracer do
+  pub struct Asked do
+    name: String
+    kind: Span.Kind
+    parent: TraceContext?
+    # From 0 to 2^56 - 1, taken from the trace id, so it is the same in every program of a trace.
+    chance: Int
+  end
+
+  pub struct
+    records: (Asked) -> Bool,
+    receiver: Receiver
+
+  # For tests: each span that ends goes to `who`. Nothing limits how many wait there.
+  pub fn telling(
+    who: Pid(Span.Ended),
+    records: (Asked) -> Bool,
+    lines: Pid(Line)? = nil,
+    attributes: Int = 128,
+    value_bytes: Int = 4096
+  ) :: Tracer do
+    let receiver = %Receiver{
+      place: {:told, who},
+      attributes: attributes,
+      value_bytes: value_bytes,
+      ids: SpanIds.new(),
+      open: Counter.new(),
+      lines: if (lines == nil) do
+        []
+      else
+        [%Receiver.Lines{to: {:told, lines}, least: :debug, most: 65536, guard: %Guard{key: ""}}]
+      end
+    }
+
+    %Tracer{records: records, receiver: receiver}
+  end
+
+  # Waits until everything that ended was sent or lost. A request that is kept whole is not sent before it ends.
+  pub fn flush(tracer: Tracer, within_ms: Int) :: :ok, do: flushed(tracer, Asking.now() + within_ms)
+
+  fn flushed(tracer: Tracer, until: Int) :: :ok do
+    let receiver = tracer.receiver
+    let left = fn -> Int.max(0, until - Asking.now()) end
+
+    List.each(receiver.whole, fn place -> Gatherer.looked(place, false, left()) end)
+    case receiver.place do
+      {:lane, lane} -> Asking.flushed(lane.box, left())
+      {:told, _} -> :ok
+    end
+    List.each(receiver.lines, fn one ->
+      case one.to do
+        {:lane, lane} -> Asking.flushed(lane.box, left())
+        {:told, _} -> :ok
+      end
+    end)
+  end
+
+  # The same tracer with its own count of open spans, for `drain`.
+  pub fn apart(tracer: Tracer) :: Tracer do
+    let receiver = tracer.receiver
+
+    %Tracer{tracer | receiver: %Receiver{receiver | open: Counter.new()}}
+  end
+
+  # Waits until every span of this tracer has ended, and then flushes. For the end of a server.
+  pub fn drain(tracer: Tracer, within_ms: Int) :: :ok do
+    let until = Asking.now() + within_ms
+
+    case tracer.receiver.place do
+      {:lane, _} ->
+        Asking.until_zero(tracer.receiver.open, until)
+        flushed(tracer, until)
+
+      {:told, _} ->
+        :ok
+    end
+  end
+end

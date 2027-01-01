@@ -1,0 +1,82 @@
+from std.io import { Log }
+from otel import { CutText, Line, Span, TraceContext }
+
+# Writes an ExportLogsServiceRequest. Field numbers are from logs.proto 1.12.0.
+mod LineMessage do
+  pub fn batch(lines: [Line], resource: [{String, Span.Value}]) :: String do
+    let scope = Protobuf.message("", 1, Protobuf.text("", 1, "zysu"))
+    let scoped = List.reduce(lines, scope, fn one, out -> Protobuf.message(out, 2, line(one)) end)
+    let whole = Protobuf.message(Protobuf.message("", 1, SpanMessage.attributes("", 1, resource)), 2, scoped)
+
+    Protobuf.message("", 1, whole)
+  end
+
+  fn line(line: Line) :: String do
+    let {number, name} = severity(line.level)
+    let timed = Protobuf.text(Protobuf.number(Protobuf.fixed64("", 1, line.at), 2, number), 3, name)
+    let words = if (line.text == ""), do: line.event, else: line.text
+    let said = Protobuf.message(timed, 5, Protobuf.message("", 1, CutText.clean(words)))
+    let described = List.reduce(SpanMessage.once(line.attributes), said, fn one, out ->
+      Protobuf.message(out, 6, pair(one))
+    end)
+
+    Protobuf.text(Protobuf.fixed64(placed(described, line.context), 11, line.at), 12, CutText.clean(line.event))
+  end
+
+  fn pair(field: {String, Log.Value}) :: String do
+    let {name, given} = field
+
+    Protobuf.message(Protobuf.text("", 1, CutText.clean(name)), 2, value(given))
+  end
+
+  fn value(given: Log.Value) :: String do
+    case given do
+      {:text, text} ->
+        Protobuf.message("", 1, CutText.clean(text))
+
+      {:word, word} ->
+        Protobuf.message("", 1, CutText.clean(word))
+
+      {:keyed, fields} ->
+        value({:map, fields})
+
+      {:bool, flag} ->
+        Protobuf.chosen("", 2, if (flag), do: 1, else: 0)
+
+      {:int, number} ->
+        Protobuf.chosen("", 3, number)
+
+      {:float, number} ->
+        Protobuf.double("", 4, number)
+
+      {:list, items} ->
+        Protobuf.message("", 5, List.reduce(items, "", fn one, out -> Protobuf.message(out, 1, value(one)) end))
+
+      {:map, fields} ->
+        Protobuf.message("", 6, List.reduce(fields, "", fn one, out -> Protobuf.message(out, 1, pair(one)) end))
+
+      :null -> ""
+    end
+  end
+
+  fn placed(sink out: String, context: TraceContext?) :: String do
+    case context do
+      nil -> out
+
+      c ->
+        let flagged = Protobuf.fixed32(out, 8, if (c.sampled), do: 1, else: 0)
+        let traced = Protobuf.message(flagged, 9, Protobuf.id(Protobuf.id("", c.high), c.low))
+
+        Protobuf.message(traced, 10, Protobuf.id("", c.span))
+    end
+  end
+
+  fn severity(level: Log.Level) :: {Int, String} do
+    case level do
+      :debug -> {5, "DEBUG"}
+      :info -> {9, "INFO"}
+      :warning -> {13, "WARN"}
+      :error -> {17, "ERROR"}
+    end
+  end
+end

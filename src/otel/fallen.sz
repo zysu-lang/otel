@@ -1,0 +1,49 @@
+from std.io import { Log }
+from std.os import { Isolated }
+from std.codec import { Encode }
+
+# Reports a process that breaks as an event of `Log`. The text of the runtime would have the words of `raise`.
+mod Fallen do
+  @event("process.broke", message: "a work broke")
+  pub struct Broke do
+    @seen(:shown)
+    work: String
+    @seen(:shown)
+    reason: String
+    # The words given to `raise`, which may hold personal data. A `:secret` field is never logged.
+    @seen(:secret)
+    detail: String
+    @seen(:shown)
+    at: String
+    derive Encode
+  end
+
+  const most_places: Int = 12
+
+  # Runs `work`. If it breaks, logs it and lets the failure go on. It does not see processes that `work` starts.
+  pub fn told(name: String, work: () -> t) :: t do
+    case Isolated.caught(work) do
+      {:zy_done, value} ->
+        value
+
+      {:zy_broke, _, detail, again} ->
+        let {why, reason, written} = again
+        let known = if (reason == ""), do: "#{why}", else: reason
+
+        Log.error(%Broke{work: copy name, reason: copy known, detail: copy detail, at: places(written)})
+        Isolated.goes_on({why, reason, ""}, detail)
+    end
+  end
+
+  # Skips the first line, which has the words of `raise`.
+  fn places(written: String) :: String do
+    let found = List.filter(List.map(String.lines(written), fn one -> String.trim(one) end), fn one ->
+      String.starts_with?(one, "at ")
+    end)
+
+    String.join(
+      List.map(List.take(found, most_places), fn one -> String.slice(one, 3, String.byte_size(one) - 3) end),
+      " < "
+    )
+  end
+end

@@ -1,0 +1,62 @@
+from std.net.http import { Http, HttpClient, HttpResponse }
+
+# An HTTP request with a span around it. The span never has the path, the query, a header or a body, which may hold
+# personal data. `route` is the path as a pattern: "/stock/:id".
+mod Asked do
+  pub fn request(
+    inout client: HttpClient,
+    span: Span,
+    method: String,
+    url: String,
+    headers: [{String, String}] = [],
+    body: Binary? = nil,
+    route: String = ""
+  ) :: Result(HttpResponse, Http.Error) do
+    let sent = if (body == nil), do: Binary.new(0), else: body
+    let name = if (route == ""), do: method, else: "#{method} #{route}"
+    let mine = begun(Span.child(span, name, kind: :client), method, url, route)
+    let answer = Http.request(&client, method, url, headers ++ Span.headers(mine), sent)
+
+    case answer do
+      {:ok, found} when found.status >= 400 ->
+        let status = Span.set(mine, "http.response.status_code", found.status)
+
+        Span.finish(Span.set(status, "error.type", "#{found.status}"), outcome: {:failed, ""})
+
+      {:ok, found} -> Span.finish(Span.set(mine, "http.response.status_code", found.status))
+
+      {:error, _} -> Span.finish(Span.set(mine, "error.type", "no_answer"), outcome: {:failed, "no answer"})
+    end
+    answer
+  end
+
+  fn begun(sink span: Span, method: String, url: String, route: String) :: Span do
+    if (not Span.recorded?(span)) do
+      span
+    else
+      let named = Span.set(span, "http.request.method", copy method)
+      let placed = if (route == ""), do: named, else: Span.set(named, "url.template", copy route)
+
+      Span.set(placed, "server.address", host(url))
+    end
+  end
+
+  # Without the user and password that a URL may have.
+  fn host(url: String) :: String do
+    let rest = case String.split_once(url, "://") do
+      {_, after_scheme} -> after_scheme
+      nil -> url
+    end
+    let place = List.reduce(["/", "?", "#"], rest, fn mark, text ->
+      case String.split_once(text, mark) do
+        {first, _} -> first
+        nil -> text
+      end
+    end)
+
+    case String.split_once(place, "@") do
+      {_, last} -> last
+      nil -> place
+    end
+  end
+end

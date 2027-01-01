@@ -1,0 +1,138 @@
+from std.io import { Log }
+from std.time import { Timestamptz }
+
+mod Line do
+  pub struct
+    # Nanoseconds since 1970.
+    at: Int,
+    level: Log.Level,
+    text: String,
+    event: String = "",
+    # Last one first.
+    attributes: Log.Fields = [],
+    context: TraceContext? = nil
+
+  pub fn now(level: Log.Level, text: String, most: Int) :: Line do
+    %Line{at: (Timestamptz.now().micros + 946684800000000) * 1000, level: level, text: CutText.within(text, most)}
+  end
+
+  # `most` limits the message, which is not hidden because the program wrote it. `count` and `bytes` limit the fields.
+  pub fn of(record: Log.Record, guard: Guard, most: Int, count: Int, bytes: Int) :: Line do
+    # A user `about:` may give these two, which are not fields here.
+    let about = List.filter(record.about, fn one ->
+      let {name, _} = one
+
+      name != "trace_id" and name != "span_id"
+    end)
+    let fields = List.map(Guard.fields(guard, List.take(record.fields, count), marks: record.seen), fn one ->
+      let {name, value} = one
+
+      {copy name, within(value, bytes, 0)}
+    end)
+
+    %Line{
+      at: record.at,
+      level: record.level,
+      text: copy CutText.within(record.message, most),
+      event: copy CutText.within(record.event, bytes),
+      attributes: beside(List.reverse(fields), List.reverse(copy about))
+    }
+  end
+
+  fn deepest() :: Int, do: 16
+
+  fn within(value: Log.Value, bytes: Int, deep: Int) :: Log.Value do
+    case value do
+      _ when deep >= deepest() ->
+        {:text, "..."}
+
+      {:text, text} ->
+        {:text, copy CutText.within(text, bytes)}
+
+      {:word, word} ->
+        {:word, copy CutText.within(word, bytes)}
+
+      {:keyed, fields} ->
+        within({:map, fields}, bytes, deep)
+
+      {:list, items} ->
+        {:list, List.map(items, fn one -> within(one, bytes, deep + 1) end)}
+
+      {:map, fields} ->
+        {:map, List.map(fields, fn one ->
+          let {name, inside} = one
+
+          {copy name, within(inside, bytes, deep + 1)}
+        end)}
+
+      other -> copy other
+    end
+  end
+
+  # A field with a name that is already taken gets a _ at its end, as in `Log`, so it never passes for who asked.
+  pub fn beside(own: Log.Fields, known: Log.Fields) :: Log.Fields do
+    let taken = names(known)
+
+    List.map(own, fn one ->
+      let {name, value} = one
+
+      {free(name, taken), value}
+    end) ++ known
+  end
+
+  pub fn names(fields: Log.Fields) :: [String] do
+    List.map(fields, fn one ->
+      let {name, _} = one
+
+      name
+    end)
+  end
+
+  pub fn free(name: String, taken: [String]) :: String do
+    if (List.member?(taken, name)), do: free(name <> "_", taken), else: name
+  end
+
+  pub fn fields(attributes: [{String, Span.Value}]) :: Log.Fields do
+    List.map(attributes, fn one ->
+      let {name, given} = one
+      let value: Log.Value = case given do
+        {:text, text} -> {:text, copy text}
+        {:int, number} -> {:int, number}
+        {:bool, flag} -> {:bool, flag}
+        {:float, number} -> {:float, number}
+      end
+
+      {copy name, value}
+    end)
+  end
+
+  pub fn size(line: Line) :: Int do
+    List.reduce(line.attributes, 300 + String.byte_size(line.text) + String.byte_size(line.event), fn one, all ->
+      all + weight(one)
+    end)
+  end
+
+  fn weight(field: {String, Log.Value}) :: Int do
+    let {name, value} = field
+
+    128 + String.byte_size(name) + (case value do
+      {:text, text} -> String.byte_size(text)
+      {:word, word} -> String.byte_size(word)
+      {:keyed, fields} -> List.reduce(fields, 0, fn one, all -> all + weight(one) end)
+      {:list, items} -> List.reduce(items, 0, fn one, all -> all + weight({"", one}) end)
+      {:map, fields} -> List.reduce(fields, 0, fn one, all -> all + weight(one) end)
+      _ -> 0
+    end)
+  end
+
+  pub fn told?(level: Log.Level, least: Log.Level) :: Bool, do: rank(level) >= rank(least)
+
+  fn rank(level: Log.Level) :: Int do
+    case level do
+      :debug -> 0
+      :info -> 1
+      :warning -> 2
+      :error -> 3
+    end
+  end
+end

@@ -1,0 +1,332 @@
+from std.time import { Timestamptz }
+from otel.sending import { Gatherer }
+from std.os import { Clock, Isolated, Loan, Processes }
+
+# One piece of work and how long it took. It is a plain value: pass it as an argument or in a message. Every function
+# also accepts a span that is not recorded, and does nothing with it.
+#
+#     let mine = Span.child(span, "charge the card")
+#     let receipt = Card.charge(order, mine)
+#
+#     Span.finish(Span.set(mine, "order.items", 3))
+mod Span do
+  # :server answers a request, :client makes one, and :producer and :consumer are for queues.
+  pub type Kind = :internal | :server | :client | :producer | :consumer
+
+  pub type Value = {:text, String} | {:int, Int} | {:bool, Bool} | {:float, Float}
+
+  # The text must not hold personal data.
+  pub type Outcome = :unset | {:failed, String}
+
+  pub struct
+    context: TraceContext,
+    # Empty when it is not recorded. A list, so that a copy is only one pointer.
+    to: [Receiver] = [],
+    loan: [Loan] = [],
+    parent: Int = 0,
+    from_outside: Bool = false,
+    name: String = "",
+    kind: Kind = :internal,
+    # Wall clock minus monotonic clock, read once per request, so that a change of the clock does not move its spans.
+    anchor: Int = 0,
+    began: Int = 0,
+    # Last one first.
+    attributes: [{String, Value}] = [],
+    count: Int = 0,
+    dropped: Int = 0,
+    links: [TraceContext] = [],
+    # Set even when it is not recorded. `whole` has the id of the first span of the request.
+    lines: [Receiver.Lines] = [],
+    whole: [{Gatherer.Place, Int}] = [],
+    # The same id, when `whole` is removed.
+    request: Int = 0
+
+  pub struct Ended do
+    span: Span
+    outcome: Outcome
+    start: Int
+    stop: Int
+  end
+
+  pub fn none() :: Span, do: %Span{context: %TraceContext{}}
+
+  # The first span of a request in this program. `attributes` are kept even if the process dies, unlike those of `set`.
+  pub fn begin(
+    tracer: Tracer,
+    name: String,
+    kind: Kind = :internal,
+    parent: TraceContext? = nil,
+    attributes: [{String, Value}] = []
+  ) :: Span do
+    let receiver = tracer.receiver
+    let ids = receiver.ids
+    let records = tracer.records
+    let trace = if (parent == nil), do: %TraceContext{high: SpanIds.next(ids), low: SpanIds.next(ids)}, else: parent
+    let chance = trace.low &&& 72057594037927935
+    let sampled = records(%Tracer.Asked{name: name, kind: kind, parent: parent, chance: chance})
+    let context = %TraceContext{trace | span: SpanIds.next(ids), sampled: sampled}
+    let whole = List.map(receiver.whole, fn place -> {place, context.span} end)
+
+    Receiver.begun(whole, context)
+
+    if (sampled or List.any?(receiver.whole, fn place -> place.failed or place.slow_ms != nil end)) do
+      let now = Clock.monotonic_ns()
+      let bare = %Span{
+        context: context,
+        to: [receiver],
+        parent: trace.span,
+        from_outside: parent != nil,
+        name: name,
+        kind: kind,
+        anchor: hour_ns() - now,
+        began: now,
+        lines: receiver.lines,
+        whole: whole
+      }
+
+      guarded(receiver, List.reduce(attributes, bare, fn one, span -> with_one(span, one) end))
+    else
+      # If the process dies, the loan still releases what was kept of the request.
+      %Span{context: context, lines: receiver.lines, whole: whole, loan: Receiver.watch(whole)}
+    end
+  end
+
+  fn with_one(span: Span, one: {String, Value}) :: Span do
+    case one do
+      {name, {:text, text}} -> set(copy span, copy name, copy text)
+      {name, value} -> kept(copy span, copy name, copy value)
+    end
+  end
+
+  fn hour_ns() :: Int, do: (Timestamptz.now().micros + 946684800000000) * 1000
+
+  pub fn child(span: Span, name: String, kind: Kind = :internal) :: Span do
+    case span.to do
+      [] ->
+        %Span{context: span.context, lines: span.lines, whole: span.whole}
+
+      [receiver | _] ->
+        guarded(
+          receiver,
+          %Span{
+            context: %TraceContext{span.context | span: SpanIds.next(receiver.ids)},
+            to: span.to,
+            parent: span.context.span,
+            name: name,
+            kind: kind,
+            anchor: span.anchor,
+            began: Clock.monotonic_ns(),
+            lines: span.lines,
+            whole: span.whole
+          }
+        )
+    end
+  end
+
+  # If the process dies before `finish`, the last copy goes and the loan reports the span.
+  fn guarded(receiver: Receiver, span: Span) :: Span do
+    %Span{span | loan: [Receiver.guard(receiver, bare(span))]}
+  end
+
+  fn bare(span: Span) :: Span do
+    %Span{span | to: [], loan: [], lines: [], whole: [], request: request(span)}
+  end
+
+  pub fn request(span: Span) :: Int do
+    case span.whole do
+      [{_, key} | _] -> key
+      [] -> span.request
+    end
+  end
+
+  # Runs `work` as part of the request: its `Log` lines, and those of processes that it starts, get the trace. Needs
+  # `logs:` or `whole:`. For a process that already existed see `Processes.trace_mark` and `Processes.trace_with`.
+  pub fn within(span: Span, work: () -> t) :: t do
+    let number = request(span)
+
+    if (number == 0), do: work(), else: Processes.trace_with(number, work)
+  end
+
+  pub fn first?(span: Span) :: Bool, do: request(span) != 0 and request(span) == span.context.span
+
+  pub fn recorded?(span: Span) :: Bool do
+    case span.to do
+      [] -> false
+      _ -> true
+    end
+  end
+
+  pub fn named(sink span: Span, name: String) :: Span do
+    if (recorded?(span)), do: %Span{span | name: name}, else: span
+  end
+
+  # Use the names of https://opentelemetry.io/docs/specs/semconv/. Anyone who sees the traces sees the values.
+  pub fn set(sink span: Span, name: String, value: String) :: Span do
+    case span.to do
+      [] -> span
+      [receiver | _] -> added(span, receiver.attributes, name, {:text, CutText.within(value, receiver.value_bytes)})
+    end
+  end
+
+  pub fn set(sink span: Span, name: String, value: Int) :: Span, do: kept(span, name, {:int, value})
+
+  pub fn set(sink span: Span, name: String, value: Bool) :: Span, do: kept(span, name, {:bool, value})
+
+  pub fn set(sink span: Span, name: String, value: Float) :: Span, do: kept(span, name, {:float, value})
+
+  fn kept(sink span: Span, name: String, sink value: Value) :: Span do
+    case span.to do
+      [] -> span
+      [receiver | _] -> added(span, receiver.attributes, name, value)
+    end
+  end
+
+  fn added(sink span: Span, most: Int, name: String, sink value: Value) :: Span do
+    let before = span.attributes
+    let there = List.any?(before, fn one -> of_name?(one, name) end)
+
+    cond do
+      there ->
+        let others = List.filter(before, fn one -> not of_name?(one, name) end)
+
+        %Span{span | attributes: [{name, value} | others]}
+
+      span.count >= most -> %Span{span | dropped: span.dropped + 1}
+
+      true -> %Span{span | attributes: [{name, value} | before], count: span.count + 1}
+    end
+  end
+
+  fn of_name?(one: {String, Value}, name: String) :: Bool do
+    let {found, _} = one
+
+    found == name
+  end
+
+  # Puts a value on every span and line of the request, even those that ended before. Needs `whole:` or `logs:`. Use
+  # Masked.text for a token or a session.
+  pub fn mark(span: Span, name: String, value: String) :: :ok, do: marking(span, name, {:text, value})
+
+  pub fn mark(span: Span, name: String, value: Int) :: :ok, do: marking(span, name, {:int, value})
+
+  fn marking(span: Span, name: String, value: Value) :: :ok do
+    case span.whole do
+      [{place, key} | _] ->
+        Processes.post(place.box, {:mark, key, copy name, cut(value)})
+        :ok
+
+      [] -> :ok
+    end
+  end
+
+  fn cut(value: Value) :: Value do
+    case value do
+      {:text, text} -> {:text, copy CutText.within(text, 4096)}
+      other -> copy other
+    end
+  end
+
+  pub fn marked(sink span: Span, marks: [{String, Value}]) :: Span do
+    %Span{span | attributes: span.attributes ++ marks}
+  end
+
+  # Links work to the request that asked for it. Keep `TraceContext.show(span.context)` with the task.
+  pub fn linked(sink span: Span, asked: TraceContext?) :: Span do
+    if (asked == nil or not recorded?(span)), do: span, else: %Span{span | links: [asked | span.links]}
+  end
+
+  pub fn sent?(span: Span, failed: Bool) :: Bool do
+    case span.whole do
+      _ when span.context.sampled ->
+        recorded?(span)
+
+      [{place, _} | _] when recorded?(span) ->
+        let slow = place.slow_ms
+
+        (failed and place.failed) or (slow != nil and Clock.monotonic_ns() - span.began >= slow * 1000000)
+
+      _ -> false
+    end
+  end
+
+  # Only the first call counts, whatever copy it is called on.
+  pub fn finish(sink span: Span, outcome: Outcome = :unset) :: :ok do
+    case {span.to, span.loan} do
+      {[receiver | _], [loan | _]} ->
+        if (Loan.settle(loan)) do
+          let whole = span.whole
+          let first = first?(span)
+          let sent = sent?(span, outcome != :unset)
+          let chosen = span.context.sampled
+
+          Receiver.given(receiver, ended_now(span, outcome), whole, chosen)
+          if (first), do: Receiver.over(whole, sent)
+        end
+        :ok
+
+      {[], [loan | _]} ->
+        let whole = span.whole
+
+        if (Loan.settle(loan)), do: Receiver.over(whole, false)
+        :ok
+
+      _ -> :ok
+    end
+  end
+
+  # A copy that can have children but cannot finish. The original still reports the death of its process.
+  pub fn lent(span: Span) :: Span, do: %Span{copy span | loan: []}
+
+  pub fn size(ended: Ended) :: Int do
+    weight(ended.span.attributes, 400 + String.byte_size(ended.span.name))
+  end
+
+  pub fn weight(attributes: [{String, Value}], rest: Int) :: Int do
+    List.reduce(attributes, rest, fn one, all ->
+      let {name, given} = one
+
+      all + 128 + String.byte_size(name) + (case given do
+        {:text, text} -> String.byte_size(text)
+        _ -> 0
+      end)
+    end)
+  end
+
+  # The time of the death is not known here, so `stop` is `start`.
+  pub fn lost(sink span: Span) :: Ended do
+    let start = span.began + span.anchor
+
+    %Ended{span: span, outcome: {:failed, gone()}, start: start, stop: start}
+  end
+
+  pub fn gone() :: String, do: "its process ended before it"
+
+  pub fn ended_now(sink span: Span, outcome: Outcome) :: Ended do
+    let start = span.began + span.anchor
+    let stop = Clock.monotonic_ns() + span.anchor
+
+    %Ended{span: bare(span), outcome: outcome, start: start, stop: stop}
+  end
+
+  # Runs `work` in a child span. If it breaks, the span has the name of the reason, and the failure goes on.
+  pub fn measure(span: Span, name: String, work: (Span) -> t) :: t do
+    if (not recorded?(span)) do
+      work(span)
+    else
+      let mine = child(span, name)
+
+      case Isolated.caught(fn -> work(mine) end) do
+        {:zy_done, value} ->
+          finish(mine)
+          value
+
+        {:zy_broke, reason, detail, again} ->
+          finish(mine, outcome: {:failed, "#{reason}"})
+          Isolated.goes_on(again, detail)
+      end
+    end
+  end
+
+  # The headers that put the spans of another program under this one.
+  pub fn headers(span: Span) :: [{String, String}], do: TraceContext.headers(span.context)
+end

@@ -1,0 +1,6 @@
+[project]
+name = "otel"
+version = "0.3.1"
+description = "traces and logs for OpenTelemetry"
+license = "Apache-2.0"
+repository = "https://github.com/zysu-lang/otel"

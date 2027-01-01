@@ -1,0 +1,103 @@
+from std.io import { Log }
+from otel.sending import { Gatherer, Lane }
+from std.os import { Counter, Loan, Processes }
+
+# Plain data without functions, so that a value with a span can be compared.
+mod Receiver do
+  pub type Place = {:lane, Lane} | {:told, Pid(Span.Ended)}
+
+  pub struct Lines do
+    to: {:lane, Lane} | {:told, Pid(Line)}
+    least: Log.Level
+    most: Int
+    guard: Guard
+  end
+
+  # `open` counts the spans that began here and did not end.
+  pub struct
+    place: Place,
+    attributes: Int,
+    value_bytes: Int,
+    ids: SpanIds,
+    open: Counter,
+    lines: [Lines] = [],
+    whole: [Gatherer.Place] = []
+
+  pub type Whole = [{Gatherer.Place, Int}]
+
+  # Runs in the process that finished the span, and never waits.
+  pub fn given(receiver: Receiver, ended: Span.Ended, whole: Whole, chosen: Bool) :: :ok do
+    case {whole, receiver.place} do
+      {[{place, key} | _], _} -> Gatherer.given(place, key, {:span, ended}, chosen)
+      {_, {:lane, lane}} -> Lane.given(lane, {:span, ended})
+      {_, {:told, who}} -> Processes.post(who, ended)
+    end
+    let _ = Counter.add(receiver.open, -1)
+
+    :ok
+  end
+
+  # Must come before anything else of the request.
+  pub fn begun(whole: Whole, context: TraceContext) :: :ok do
+    case whole do
+      [{place, key} | _] ->
+        Processes.post(place.box, {:begun, key, copy context})
+        :ok
+
+      [] -> :ok
+    end
+  end
+
+  pub fn over(whole: Whole, sent: Bool) :: :ok do
+    case whole do
+      [{place, key} | _] ->
+        Processes.post(place.box, {:over, key, sent})
+        :ok
+
+      [] -> :ok
+    end
+  end
+
+  pub fn said(all: [Lines], line: Line, whole: Whole) :: :ok do
+    case {all, whole} do
+      {[], _} -> :ok
+
+      {_, [{place, key} | _]} -> Gatherer.given(place, key, {:line, line}, true)
+
+      _ ->
+        List.each(all, fn one ->
+          case one.to do
+            {:lane, lane} -> Lane.given(lane, {:line, copy line})
+            {:told, who} -> Processes.post(who, copy line)
+          end
+          :ok
+        end)
+    end
+  end
+
+  # `mark` is the number of `Processes.trace_as`, or 0 outside a request.
+  pub fn heard(receiver: Receiver, line: Line, mark: Int) :: :ok do
+    let whole = if (mark == 0), do: [], else: List.map(receiver.whole, fn place -> {place, mark} end)
+
+    said(receiver.lines, line, whole)
+  end
+
+  # Reports the span as lost when its last copy goes before `finish`.
+  pub fn guard(receiver: Receiver, span: Span) :: Loan do
+    let _ = Counter.add(receiver.open, 1)
+
+    case {receiver.whole, receiver.place} do
+      {[place | _], _} -> Loan.telling(place.box, {:lost, span, receiver.open})
+      {_, {:lane, lane}} -> Loan.telling(lane.box, {:lost, span, receiver.open})
+      {_, {:told, who}} -> Loan.telling(who, Span.lost(copy span))
+    end
+  end
+
+  pub fn watch(whole: Whole) :: [Loan] do
+    List.map(whole, fn one ->
+      let {place, key} = one
+
+      Loan.telling(place.box, {:over, key, false})
+    end)
+  end
+end

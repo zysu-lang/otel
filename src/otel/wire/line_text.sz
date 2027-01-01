@@ -1,0 +1,66 @@
+from std.io import { Log }
+from std.text import { Json }
+from std.time import { Timestamptz }
+from otel import { CutText, Line, TraceContext }
+
+mod LineText do
+  # The same order as the JSON of `Log`.
+  pub fn of(line: Line) :: String do
+    let first: Log.Fields = [{"time", {:text, Timestamptz.show(at(line.at))}}, {"level", {:text, level(line.level)}}]
+    let named: Log.Fields = if (line.event == ""), do: [], else: [{"event", {:text, line.event}}]
+    let said: Log.Fields = if (line.text == "" and line.event != ""), do: [], else: [{"message", {:text, line.text}}]
+    let traced: Log.Fields = case line.context do
+      nil -> []
+      c -> [{"trace_id", {:text, TraceContext.trace_id(c)}}, {"span_id", {:text, TraceContext.span_id(c)}}]
+    end
+    let head = first ++ named ++ said ++ traced
+    let taken = ["time", "level", "event", "message", "trace_id", "span_id"]
+    let own = List.map(List.reverse(line.attributes), fn one ->
+      let {name, value} = one
+
+      {Line.free(name, taken), value}
+    end)
+
+    object(head ++ List.reverse(SpanMessage.once(List.reverse(own))))
+  end
+
+  fn at(nanos: Int) :: Timestamptz, do: %Timestamptz{micros: nanos / 1000 - 946684800000000}
+
+  fn object(fields: Log.Fields) :: String do
+    "{" <> String.join(List.map(fields, fn one ->
+      let {name, given} = one
+
+      "#{text(name)}:#{value(given)}"
+    end), ",") <> "}"
+  end
+
+  fn text(written: String) :: String do
+    case Json.encode(CutText.clean(written)) do
+      {:ok, quoted} -> quoted
+      {:error, _} -> "\"\""
+    end
+  end
+
+  fn value(given: Log.Value) :: String do
+    case given do
+      {:text, written} -> text(written)
+      {:word, word} -> text(word)
+      {:keyed, fields} -> object(fields)
+      {:int, number} -> "#{number}"
+      {:bool, flag} -> "#{flag}"
+      {:float, number} -> if (Float.finite?(number)), do: Float.show(number), else: text(Float.show(number))
+      {:list, items} -> "[" <> String.join(List.map(items, fn one -> value(one) end), ",") <> "]"
+      {:map, fields} -> object(fields)
+      :null -> "null"
+    end
+  end
+
+  fn level(level: Log.Level) :: String do
+    case level do
+      :debug -> "debug"
+      :info -> "info"
+      :warning -> "warning"
+      :error -> "error"
+    end
+  end
+end

@@ -1,0 +1,323 @@
+from otel import { Span }
+from std.os import { Counter, Mailbox, Processes }
+
+# Holds what ended until it is sent. It never waits for the network, so it can always count.
+mod Keeper do
+  pub type Message =
+    # Its room in the queue is already taken.
+    | {:ended, Item.Item, Int}
+    # A span whose process died, and the counter of open spans to lower.
+    | {:lost, Span, Counter}
+    # From a Sender: the result of a batch, or that the Sender ended.
+    | {:answered, Int, Post.Sent} | {:fell, Int}
+    # Answers when everything that ended by now was sent or lost.
+    | {:flush, Pid(:ok)}
+    # `:close` answers when everything is sent, or at that time.
+    | {:report, Pid(String)} | {:close, Int, Pid(String)}
+    # Nobody holds the tracer or a span of it any more.
+    | :gone
+
+  pub struct Shape do
+    what: String
+    post: Post
+    resource: [{String, Span.Value}]
+    batch: Int
+    delay_ms: Int
+    send_ms: Int
+    most: Int
+    most_bytes: Int
+  end
+
+  pub fn shaped(shape: Shape, box: Pid(Message), queue: Queue) :: Keeper do
+    %Keeper{
+      box: box,
+      post: shape.post,
+      queue: queue,
+      resource: shape.resource,
+      delay_ms: shape.delay_ms,
+      send_ms: shape.send_ms,
+      lots: Lots.new(shape.batch)
+    }
+  end
+
+  pub struct Going do
+    number: Int
+    lot: Lots.Lot
+    until: Int
+  end
+
+  pub struct
+    box: Pid(Message),
+    me: AnyPid? = nil,
+    post: Post,
+    queue: Queue,
+    resource: [{String, Span.Value}],
+    delay_ms: Int,
+    send_ms: Int,
+    lots: Lots,
+    # When to send what waits, even if it is not a full batch.
+    due: Int = 0,
+    sender: Pid(Sender.Batch)? = nil,
+    # Each Sender and each batch gets a new number, so that an old answer is ignored.
+    number: Int = 0,
+    going: Going? = nil,
+    came: Int = 0,
+    done: Int = 0,
+    flushes: [{Int, Pid(:ok)}] = [],
+    closers: [Pid(String)] = [],
+    close_at: Int = 0,
+    shut: Bool = false,
+    # When this process ends, or 0 while somebody holds the tracer.
+    leave_at: Int = 0,
+    failure: String = "",
+    lost: Int = 0,
+    lost_at: Int = 0
+
+  # How long without a loss before the log says that all is well: a full queue would fill the log.
+  fn calm_ms() :: Int, do: 10000
+
+  fn grace_ms() :: Int, do: 50
+
+  # Messages sent with the last copy of the tracer may still arrive after `:gone`.
+  fn leaving_ms() :: Int, do: 1000
+
+  # Restarts a Keeper that dies. The mailbox belongs to this process, so its messages survive.
+  pub fn watched(sink box: Mailbox(Message), keeper: Keeper) :: :ok do
+    let ended: Mailbox(Bool) = Mailbox.open()
+    let to = Mailbox.pid(ended)
+    let _ = Processes.launch_monitored(fn -> began(keeper) end, to, fn _, why -> why == :normal end)
+
+    case Mailbox.take(ended, -1) do
+      {:value, true} ->
+        Mailbox.close(box)
+
+      _ ->
+        # If it dies at once each time, as without memory, do not spin.
+        rested(100)
+        watched(box, keeper)
+    end
+  end
+
+  fn rested(ms: Int) :: :ok do
+    let quiet: Mailbox(Bool) = Mailbox.open()
+    let _ = Mailbox.take(quiet, ms)
+
+    Mailbox.close(quiet)
+  end
+
+  fn began(keeper: Keeper) :: :ok receives Bool do
+    Queue.recounted(keeper.queue)
+    keeping(%Keeper{copy keeper | shut: Queue.closed?(keeper.queue), me: self()})
+  end
+
+  fn keeping(sink k: Keeper) :: :ok do
+    let ready = k |> on_time() |> sent_on() |> answered() |> shut_down()
+
+    if (over?(ready)) do
+      let _ = ended_sender(ready)
+
+      :ok
+    else
+      case Processes.take(ready.box, wait(ready)) do
+        {:value, message} -> keeping(heard(ready, message))
+        :empty -> keeping(ready)
+      end
+    end
+  end
+
+  fn over?(k: Keeper) :: Bool do
+    k.leave_at != 0 and Post.now() >= k.leave_at and (k.shut or quiet?(k))
+  end
+
+  fn quiet?(k: Keeper) :: Bool, do: k.going == nil and Lots.empty?(k.lots)
+
+  fn wait(k: Keeper) :: Int do
+    let going = k.going
+    let sending = if (going == nil), do: [], else: [going.until + grace_ms()]
+    let waiting = if (going == nil and not Lots.empty?(k.lots)), do: [k.due], else: []
+    let closing = if (k.closers == []), do: [], else: [k.close_at]
+    let leaving = if (k.leave_at == 0 or not (k.shut or quiet?(k))), do: [], else: [k.leave_at]
+    let first = List.min(sending ++ waiting ++ closing ++ leaving)
+
+    if (first == nil), do: -1, else: Int.max(0, first - Post.now())
+  end
+
+  fn heard(sink k: Keeper, sink message: Message) :: Keeper do
+    case message do
+      {:ended, item, bytes} ->
+        Queue.taken(k.queue, bytes)
+        came(k, item, bytes)
+
+      # Its process was gone and took no room, so take it here.
+      {:lost, span, open} ->
+        let ended = Span.ended_now(span, {:failed, Span.gone()})
+        let bytes = Span.size(ended)
+        let placed = Queue.entered?(k.queue, bytes)
+        let _ = Counter.add(open, -1)
+
+        if (placed) do
+          Queue.taken(k.queue, bytes)
+          came(k, {:span, ended}, bytes)
+        else
+          k
+        end
+
+      {:answered, number, answer} ->
+        case k.going do
+          %Going{number: going} when going == number -> judged(k, answer)
+          _ -> k
+        end
+
+      {:fell, number} ->
+        if (number == k.number) do
+          judged(%Keeper{k | sender: nil}, {:error, "the process that sends died"})
+        else
+          k
+        end
+
+      {:flush, asker} ->
+        %Keeper{k | flushes: [{k.came, asker} | k.flushes]}
+
+      {:report, asker} ->
+        Processes.post(asker, copy k.failure)
+        k
+
+      {:close, until, asker} ->
+        Queue.close(k.queue)
+        let sooner = if (k.closers == []), do: until, else: Int.min(until, k.close_at)
+
+        %Keeper{k | closers: [asker | k.closers], close_at: sooner}
+
+      :gone ->
+        %Keeper{k | leave_at: Post.now() + leaving_ms()}
+    end
+  end
+
+  fn came(sink k: Keeper, sink item: Item.Item, bytes: Int) :: Keeper do
+    if (k.shut) do
+      Queue.late(k.queue, bytes)
+      k
+    else
+      let due = if (Lots.empty?(k.lots)), do: Post.now() + k.delay_ms, else: k.due
+      var next = k
+
+      next.lots = Lots.added(next.lots, item, bytes)
+      next.due = due
+      next.came = next.came + 1
+      next
+    end
+  end
+
+  # Past its time a batch is lost, whatever its Sender does.
+  fn on_time(sink k: Keeper) :: Keeper do
+    let going = k.going
+
+    if (going != nil and Post.now() >= going.until + grace_ms()) do
+      judged(ended_sender(k), {:error, "the collector did not answer in time"})
+    else
+      k
+    end
+  end
+
+  fn ended_sender(sink k: Keeper) :: Keeper do
+    let sender = k.sender
+
+    if (sender != nil), do: Processes.kill(sender)
+    %Keeper{k | sender: nil}
+  end
+
+  fn judged(sink k: Keeper, answer: Post.Sent) :: Keeper do
+    case k.going do
+      nil ->
+        k
+
+      going ->
+        let lot = going.lot
+        let {refused, why} = case answer do
+          {:ok, 0} -> {0, ""}
+          {:ok, some} -> {Int.min(some, lot.count), "the collector refused some of a batch"}
+          {:error, why} -> {lot.count, why}
+        end
+
+        Queue.done(k.queue, lot.count, lot.bytes, refused, why)
+        let lost = Queue.lost(k.queue)
+        let now = Post.now()
+        let lost_at = if (lost == k.lost), do: k.lost_at, else: now
+
+        if (now - lost_at >= calm_ms()), do: Queue.recovered(k.queue)
+        %Keeper{k | going: nil, done: k.done + lot.count, failure: why, lost: lost, lost_at: lost_at}
+    end
+  end
+
+  fn sent_on(sink k: Keeper) :: Keeper do
+    let asked = k.flushes != [] or k.closers != [] or k.leave_at != 0
+    let time = Lots.full?(k.lots) or asked or Post.now() >= k.due
+
+    if (k.shut or k.going != nil or Lots.empty?(k.lots) or not time), do: k, else: batch_sent(with_sender(k))
+  end
+
+  fn with_sender(sink k: Keeper) :: Keeper do
+    if (k.sender != nil) do
+      k
+    else
+      let me = k.me
+      let number = k.number + 1
+      let sender = %Sender{post: k.post, resource: k.resource, to: k.box}
+      let made: Pid(Sender.Batch) = spawn fn -> Sender.started(sender) end
+
+      if (me != nil), do: Processes.tie(made, me)
+      Processes.monitor(made, k.box, fn _, _ -> {:fell, number} end)
+      %Keeper{k | sender: made, number: number}
+    end
+  end
+
+  fn batch_sent(sink k: Keeper) :: Keeper do
+    let sender = k.sender
+    let number = k.number
+    let now = Post.now()
+    let until = now + k.send_ms
+    let {lot, rest} = Lots.next(copy k.lots)
+    var next = k
+
+    if (sender != nil), do: Processes.post(sender, {:batch, number, copy lot.items, until})
+    next.lots = rest
+    next.going = %Going{number: number, lot: lot, until: until}
+    next.due = now + next.delay_ms
+    next
+  end
+
+  fn answered(sink k: Keeper) :: Keeper do
+    if (k.flushes == []) do
+      k
+    else
+      let done = k.done
+      let shut = k.shut
+      let {ready, waiting} = List.partition(k.flushes, fn one ->
+        let {count, _} = one
+
+        shut or count <= done
+      end)
+
+      List.each(ready, fn one ->
+        let {_, asker} = one
+
+        Processes.post(asker, :ok)
+      end)
+      %Keeper{k | flushes: waiting}
+    end
+  end
+
+  # What was not sent still counts as `waiting`.
+  fn shut_down(sink k: Keeper) :: Keeper do
+    let over = k.shut or quiet?(k) or Post.now() >= k.close_at
+
+    if (k.closers == [] or not over) do
+      k
+    else
+      let failure = if (k.shut or quiet?(k)), do: k.failure, else: "the time to close was over"
+
+      List.each(k.closers, fn asker -> Processes.post(asker, copy failure) end)
+      %Keeper{ended_sender(k) | closers: [], shut: true, going: nil, lots: Lots.new(1), failure: failure}
+    end
+  end
+end

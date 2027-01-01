@@ -1,0 +1,121 @@
+from std.compress import { Gzip }
+from std.net.tls import { TlsConfig }
+from otel.wire import { ExportAnswer }
+from std.os import { Clock, Mailbox, Random }
+from std.net.http import { Http, HttpClient, HttpResponse }
+
+mod Post do
+  pub struct
+    url: String,
+    hidden headers: [{String, String}],
+    compress: Bool,
+    printed: Bool = false,
+    tls: TlsConfig? = nil,
+    hidden fresh: (() -> Result([{String, String}], String))? = nil,
+    refusal: String = "",
+    before: String = ""
+
+  pub type Sent = Result(Int, String)
+
+  fn answer_bytes() :: Int, do: 4194304
+
+  pub fn client(post: Post) :: HttpClient do
+    let client = Http.with_response_limit(Http.client(), answer_bytes())
+    let tls = post.tls
+
+    if (tls == nil), do: client, else: Http.with_tls(client, tls)
+  end
+
+  fn ready(post: Post) :: Result(Post, String) do
+    let fresh = post.fresh
+
+    cond do
+      post.refusal != "" -> {:error, post.refusal}
+
+      fresh == nil -> {:ok, post}
+
+      true ->
+        case fresh() do
+          {:ok, headers} -> {:ok, %Post{post | headers: headers}}
+          {:error, why} -> {:error, "there are no headers: #{why}"}
+        end
+    end
+  end
+
+  # `until` is on the monotonic clock.
+  pub fn delivered(inout client: HttpClient, given: Post, body: String, until: Int) :: Sent do
+    case ready(given) do
+      {:ok, post} -> written(&client, post, body, until)
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  fn written(inout client: HttpClient, post: Post, body: String, until: Int) :: Sent do
+    let octets = Binary.from_string(body)
+    let headers = [{"content-type", "application/x-protobuf"} | post.headers]
+
+    if (post.compress) do
+      let packed = %Post{post | headers: [{"content-encoding", "gzip"} | headers]}
+
+      tried(&client, packed, Gzip.compress(octets), until, 250)
+    else
+      tried(&client, %Post{post | headers: headers}, octets, until, 250)
+    end
+  end
+
+  fn tried(inout client: HttpClient, post: Post, body: Binary, until: Int, wait_ms: Int) :: Sent do
+    let left = until - now()
+
+    if (left <= 0) do
+      {:error, if (post.before == ""), do: "the time was over", else: post.before}
+    else
+      # Each step may use all the time left. The Keeper stops the Sender if they take too long together.
+      client = Http.with_client_timeouts(client, left, left, 30000)
+      let {why, pause} = case Http.request(&client, "POST", post.url, post.headers, body) do
+        {:ok, answer} when answer.status == 200 -> {nil, ExportAnswer.refused(answer.body)}
+        {:ok, answer} -> {"the collector answered #{answer.status}", pause(answer, wait_ms)}
+        {:error, why} -> {"#{why}", some_of(wait_ms)}
+      end
+
+      cond do
+        why == nil ->
+          {:ok, pause}
+
+        pause < 0 or now() + pause >= until ->
+          {:error, why}
+
+        true ->
+          rested(pause)
+          tried(&client, %Post{post | before: why}, body, until, Int.min(wait_ms * 2, 5000))
+      end
+    end
+  end
+
+  # The pause before the next try, or -1 for none. OTLP allows a retry only for these statuses.
+  fn pause(answer: HttpResponse, wait_ms: Int) :: Int do
+    if (List.member?([408, 429, 502, 503, 504], answer.status)) do
+      let said = Http.response_field(answer, "retry-after")
+      let seconds = if (said == nil), do: nil, else: String.to_int(said)
+
+      if (seconds != nil and Int.between?(seconds, 0, 86400)), do: seconds * 1000, else: some_of(wait_ms)
+    else
+      -1
+    end
+  end
+
+  # Random, from half to all of it, so that many programs do not retry together.
+  fn some_of(wait_ms: Int) :: Int do
+    let chance = Random.below_bytes(1)
+
+    wait_ms / 2 + wait_ms * (if (chance == nil), do: 0, else: chance) / 512
+  end
+
+  fn rested(ms: Int) :: :ok do
+    let quiet: Mailbox(Bool) = Mailbox.open()
+    let _ = Mailbox.take(quiet, ms)
+
+    Mailbox.close(quiet)
+  end
+
+  pub fn now() :: Int, do: Clock.monotonic_ns() / 1000000
+end
